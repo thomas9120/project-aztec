@@ -88,6 +88,8 @@ class DetectionTests(unittest.TestCase):
             ("hy4", "Hy4-Flash-Maya-XS.gguf", "hy_v4_flash", {}, "hy4", None),
             ("ik2-mini", "Inkling-2-Mini-Maya-L-NVFP4.gguf", "inkling2",
              {"block_count": 24, "expert_count": 128}, "ik2", "mini"),
+            ("ik2-mini-loop", "Inkling-2-Mini-UD-Q4_K_XL.gguf", "inkling2_loop",
+             {"block_count": 24, "expert_count": 128}, "ik2", "mini"),
             ("ik2-small", "Inkling-2-Small-IQ2_XXS-mix.gguf", "inkling2",
              {"block_count": 48, "expert_count": 384}, "ik2", "small"),
             ("ling", "Ling-3.2-air-Maya-S-IQ2_XXS.gguf", "bailingmoe3", {}, "ling", None),

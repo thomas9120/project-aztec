@@ -2789,6 +2789,8 @@ def apply_local_model(a, info: dict) -> str:
         a.model = IK2
         a.model_dir = str(info["dir"])
         a.gguf_dir = None
+        if info.get("first_file"):
+            a.ik2_local_gguf = str(info["first_file"])
         if quant and not getattr(a, "ik2_quant", None):
             a.ik2_quant = quant
         elif sub == "small" and not getattr(a, "ik2_quant", None):
@@ -13103,7 +13105,7 @@ def ik2_about(small: bool = False) -> str:
                 f"--model {Q.IK2_SMALL_IDS[3]} / {Q.IK2_SMALL_IDS[4]} name one); about 150 / 130 GB of VRAM and RAM together: "
                 "NVIDIA V100 / RTX 20 and newer with 12 GB or more on one or more GPUs (the experts that do not fit "
                 "in VRAM stay in RAM), AMD RDNA 3 / 3.5 / 4 from 12 GB the same way, or a Ryzen AI Max (Gorgon "
-                "Halo) with 192 GB (every expert in its memory); Linux (one NVIDIA GPU on Windows); tool calls, its "
+                "Halo) with 192 GB (every expert in its memory); Linux and Windows (one GPU on Windows and AMD); tool calls, its "
                 "thinking levels, up to a 1M context, its own MTP drafter (3.4 GB, measured once on this PC, the "
                 "same answers)" + (", pictures (its vision tower, 0.7 GB)" if ik2_vision_model(True) else "") +
                 "; one answer at a time.")
@@ -13112,7 +13114,7 @@ def ik2_about(small: bool = False) -> str:
             f"on its own engine, in Maya's GGUF, Maya-L ({gb}); NVIDIA V100 / "
             "RTX 20 and newer with 8 GB or more (experts that do not fit in VRAM stay in RAM: about 13 GB of RAM with an 8 GB card), or "
             "AMD RDNA 3 / 3.5 / 4 with 12 GB or more (the same: experts that do not fit stay in RAM) or a Halo / APU "
-            "with 24 GB (every expert in memory); Linux only; tool calls, "
+            "with 24 GB (every expert in memory); Linux and Windows; tool calls, "
             "its thinking levels, up to a 256K context, pictures (its vision tower, 0.6 GB), drafting on RTX 30 / A100 "
             "and newer with every expert in VRAM, or AMD (its own drafter, 0.6 GB, and the prompt lookup: measured once on this PC, the same answers); "
             "one answer at a time.")
@@ -13131,8 +13133,18 @@ def ik2_dir(a, models: Path, prev: dict) -> Path:
 
 def ik2_model_step(a, d: Path, models: Path) -> Path | None:
     """The model's GGUF in d, downloaded when it is not there, then checked against its published sha256; None when
-    it was not downloaded."""
+    it was not downloaded.  A user-selected local GGUF (a.ik2_local_gguf) is used directly without downloading."""
     key = getattr(a, "ik2_quant", None) or Q.IK2_QUANT   # (ik2_quant_pick's)
+    local_gguf = getattr(a, "ik2_local_gguf", None)
+    if local_gguf:
+        lf = Path(local_gguf)
+        if lf.is_file():
+            step(5, f"the model (local: {lf.name})")
+            ok(f"local GGUF: {lf.name} ({lf.stat().st_size / 1e9:.1f} GB in {lf.parent})")
+            if rotational(lf.parent):
+                warn(f"{lf.parent} is on a spinning hard disk: every start copies the whole model from it into VRAM - an NVMe SSD "
+                     "starts it in seconds (--models-dir)")
+            return lf
     step(5, f"the model ({Q.shown('ik2', key)})")
     m = ik2_entry(key)
     files = [d / m["gguf"]] + [d / n for n in m["files"] if n != m["gguf"]]   # (the first shard first; Small: 4)
@@ -13451,11 +13463,15 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     amd = pc.get("backend") == "hip"
     intel = pc.get("backend") == "intel"               # (a discrete Arc card: check_intel_pc's)
     apu = False
-    if amd:   # (AMD, Linux: RDNA 3 / 3.5 / 4 - a card from 12 GB, the offload path under 24; an APU's memory is the RAM)
+    if amd:   # (AMD, Linux and Windows: RDNA 3 / 3.5 / 4 - a card from 12 GB, the offload path under 24; an APU's memory is the RAM)
         g = dict(pc["gpus"][0])
         if hip_unified_memory(g):
             ram = mem_gb()[0]
-            g.update(unified_memory=True, memory_gb=apu_memory(vram, ram, not WIN) - apu_margin_gb(ram))
+            # On Windows an APU's GPU memory is its Variable Graphics Memory share (HIP's vram_gb) less desktop reserve
+            # (matching hy4_apu_gib), not vram + OS RAM; on Linux HIP draws from shared RAM less max(8 GB, 10%).
+            g.update(unified_memory=True,
+                     memory_gb=(max(vram - hip_reserve_mib([g]) / 1024.0, 0.0) if WIN else
+                                apu_memory(vram, ram, not WIN) - apu_margin_gb(ram)))
             vram = g["memory_gb"]
             apu = True
         why = IK2F.unsupported("hip", WIN, len(pc["gpus"]), [g], mem_gb()[0], model=ik2_size(a))
@@ -13479,8 +13495,8 @@ def set_up_ik2(a, prev: dict) -> Path | None:
         warn(f"{IK2_SHOWN} is run by its contributor on RTX 3090 cards (Linux) and by Maya's "
          "team on V100s (Linux) and an RTX 3050 8 GB (Windows), not yet on every card - tell us how it goes in "
          "an issue" if not amd else
-         f"{IK2_SHOWN} on AMD is run by Maya's team on a Radeon 8065S (Gorgon Halo, "
-         "Linux, also set as a 12 and a 16 GB card), not yet on Radeon RX 7000 / 9000 cards - tell us how it goes "
+         f"{IK2_SHOWN} on AMD is run on a Radeon 8065S (Gorgon Halo, Linux), a Radeon 8060S (Strix Halo, Windows), "
+         "and a Radeon AI PRO R9700 (Windows), not yet on every Radeon RX 7000 / 9000 card - tell us how it goes "
          "in an issue")
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
@@ -13555,7 +13571,7 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     meta = build_step(a, pc, llama, "maya-ik2")        # 4
     if not IK2_EXE.exists():
         fail(f"the engine was not built ({IK2_EXE})", "the reason is in the build's messages above (maya-ik2 needs "
-             + ("an RDNA 3 / 3.5 / 4 GPU in the build's list, on Linux)" if amd else
+             + ("an RDNA 3 / 3.5 / 4 GPU in the build's list)" if amd else
                 "oneAPI's DPC++ compiler and a discrete Arc card)" if intel else
                 "a V100 / RTX 20 or newer card in the build's GPU list)"))
     gguf = ik2_model_step(a, d, models)               # 5

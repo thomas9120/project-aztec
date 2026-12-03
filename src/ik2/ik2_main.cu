@@ -63,6 +63,9 @@
 #ifndef MAYA_USE_HIP
 #include <dxgi1_4.h>   // (the process's pinning budget: win_pin_budget)
 #include "maya/core/win_pin_plan.hpp"   // (the margin kept under it, #1378)
+#else
+#include "maya/platform/commit.hpp"     // (Windows APU commit growth)
+#include "maya/platform/dedicated.hpp"  // (Windows APU dedicated VRAM carve-out)
 #endif
 #include <io.h>
 #include <process.h>
@@ -10568,7 +10571,14 @@ HotState g_hot;
 
 long long hot_mem_avail(long long* total) {
     long long av = -1, tot = -1;
-#ifndef _WIN32
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    if (GlobalMemoryStatusEx(&ms)) {
+        av = (long long) ms.ullAvailPhys;
+        tot = (long long) ms.ullTotalPhys;
+    }
+#else
     if (FILE* f = std::fopen("/proc/meminfo", "r")) {
         char ln[256];
         while (std::fgets(ln, sizeof ln, f)) {
@@ -11590,11 +11600,40 @@ int main(int argc, char** argv) {
         size_t fr0 = 0, tot0 = 0;
         CU(mem_info(&fr0, &tot0));
 #ifdef MAYA_USE_HIP
-        {   // (an AMD APU whose memory is the RAM - Strix / Gorgon Halo on Linux: HIP's free figure is the GTT's, which
-            //  can exceed what the RAM has left; the engines keep max(8 GiB, 10% of the RAM) free for the system)
+        {   // (an AMD APU whose memory is the RAM - Strix / Gorgon Halo: on Linux HIP's free figure is the GTT's, which
+            //  can exceed what the RAM has left; on Windows HIP counts dedicated carve-out + shared system memory and
+            //  charges GPU allocations to Windows' commit. Keep within dedicated memory and available commit / RAM less
+            //  max(8 GiB, 10% of the RAM) for the system.)
             cudaDeviceProp p{};
             CU(cudaGetDeviceProperties(&p, 0));
             g_apu = p.integrated && !getenv("IK2_VRAM_GB");   // (IK2_VRAM_GB: tests - the APU as a discrete card)
+#ifdef _WIN32
+            if (g_apu) {
+                const uint64_t ded = maya::platform::dedicated_bytes(p.luid);
+                size_t room = fr0;
+                if (ded > 0 && ded < tot0) {
+                    const size_t used = tot0 > fr0 ? tot0 - fr0 : 0;
+                    room = ded > used ? (size_t) (ded - used) : 0;
+                }
+                MEMORYSTATUSEX ms{};
+                ms.dwLength = sizeof ms;
+                uint64_t commit = 0, margin = 0;
+                if (GlobalMemoryStatusEx(&ms)) {
+                    commit = (uint64_t) ms.ullAvailPageFile +
+                             maya::platform::commit_growth((uint64_t) ms.ullTotalPhys);
+                    margin = std::max<uint64_t>((uint64_t) 8 << 30, (uint64_t) ms.ullTotalPhys / 10);
+                    const size_t croom = commit > margin ? (size_t) (commit - margin) : 0;
+                    if (croom < room) room = croom;
+                }
+                if (room < fr0) {
+                    std::printf("apu (Windows): %.1f GiB dedicated (HIP reports %.1f GiB with shared), %.1f GiB "
+                                "commit free (%.1f GiB kept for the system) -> %.1f GiB for the model\n",
+                                ded / 1073741824.0, tot0 / 1073741824.0, commit / 1073741824.0,
+                                margin / 1073741824.0, room / 1073741824.0);
+                    fr0 = room;
+                }
+            }
+#else
             FILE* mi = p.integrated ? std::fopen("/proc/meminfo", "r") : nullptr;
             if (mi) {
                 char line[256];
@@ -11608,6 +11647,7 @@ int main(int argc, char** argv) {
                 const size_t room = av_kb * 1024 > margin ? (size_t) (av_kb * 1024 - margin) : 0;
                 if (av_kb && room < fr0) fr0 = room;
             }
+#endif
         }
 #endif
 #ifdef MAYA_USE_SYCL   // (IK2_RESERVE_MB, tests: a file that only just fits a card run with every expert in VRAM)

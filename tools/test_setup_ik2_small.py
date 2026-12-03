@@ -281,10 +281,10 @@ class SplitRam(unittest.TestCase):
 
 
 
-# Inkling-2-Mini's answers of tools/ik2_fit.py over a grid of cards, RAM, contexts and caches - the sha256 of v1.1.84's
-# (05cb3826; compared one by one with that file's own answers: 12,740 equal).  Small's figures are another size's: any
-# change here is a change of Mini's.
-MINI_GRID_SHA = "d0c8995c906f0c097551c496074f3dee91331c21e6fbf0918185d84393852ad2"
+# Inkling-2-Mini's answers of tools/ik2_fit.py over a grid of cards, RAM, contexts and caches - originally v1.1.84's
+# (05cb3826), updated when 3-GPU Linux split and Windows+HIP support were enabled.  Small's figures are another size's:
+# any change here is a change of Mini's.
+MINI_GRID_SHA = "da478b242abe108e7340e512a540e84d38fb7be251e1a04337eaaacd038fca1d"
 
 
 def mini_grid(F) -> str:
@@ -320,6 +320,8 @@ class MiniAsBefore(unittest.TestCase):
 
     def test_fit_grid(self):
         self.assertEqual(mini_grid(F), MINI_GRID_SHA)
+        self.assertIsNone(F.unsupported("hip", True, 1, [{"arch": "gfx1151", "vram_gb": 96, "unified_memory": True, "memory_gb": 93}], 32))
+        self.assertIsNone(F.unsupported("hip", True, 1, [{"arch": "gfx1201", "vram_gb": 32}], 32))
         self.assertIsNone(F.unsupported("cuda", False, 3, [{"arch": 70, "vram_gb": 32}] * 3, 183))  # (3 V100s)
         self.assertIn("on 3 GPUs needs 8 GB", F.unsupported("cuda", False, 3, [{"arch": 70, "vram_gb": v} for v in (32, 32, 6)], 183))
         for m in (None, "mini", "MINI"):

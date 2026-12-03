@@ -232,13 +232,13 @@ Hy4-Flash also sets up on an AMD GPU under Windows - a Strix Halo / Gorgon Halo,
 
 ### Inkling-2-Mini
 
-`./maya.sh --setup --backend hip --model inkling-2-mini` (Linux). Its engine (`maya-ik2`) runs on an RDNA 3 / 3.5 / 4
+`./maya.sh --setup --backend hip --model inkling-2-mini` (Linux) or `START-MAYA.bat --backend hip --setup --model inkling-2-mini` (Windows). Its engine (`maya-ik2`) runs on an RDNA 3 / 3.5 / 4
 GPU (gfx11 / gfx12) with 12 GB of VRAM or more - under 24 GB the experts the card does not hold stay in RAM (about 9 GB
-of RAM with a 12 GB card) - or a Strix Halo / Gorgon Halo, whose memory is the RAM and holds the whole model (the
-setup counts what the system leaves, less max(8 GB, 10%)). Run by Maya's team on a
-Radeon 8065S (Gorgon Halo, Ubuntu, ROCm 7.1): text, thinking, tool calls and pictures, the same greedy answers over
-starts; Radeon RX 7000 / 9000 cards build the same engine but have not been run here yet. Older AMD GPUs and AMD
-under Windows are refused by the setup in one line. docs/INKLING2.md has the engine's AMD paths.
+of RAM with a 12 GB card) - or a Strix Halo / Gorgon Halo, whose memory holds the whole model (on Linux, the setup counts
+what the system leaves less max(8 GB, 10%); on Windows, it uses the GPU's Variable Graphics Memory share less desktop
+reserve and caps to dedicated memory and commit at runtime). Verified on a Radeon 8065S (Gorgon Halo, Ubuntu, ROCm 7.1),
+a Radeon 8060S (Strix Halo, Windows 11, TheRock ROCm), and a Radeon AI PRO R9700 (Windows 10, ROCm 7.14.1). Older AMD
+GPUs are refused by the setup in one line. docs/INKLING2.md has the engine's AMD paths.
 
 ### Ling-3.2-air
 
