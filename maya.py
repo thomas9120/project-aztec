@@ -1773,7 +1773,9 @@ def intel_glm_fit(a, models: Path, quant: str) -> None:
     d = intel_model_dir(a) or download_dir(models, quant)
     shards = local_shards(m, d)
     if any(file_incomplete(m, s) for s in shards):
-        on_disk = sum(s.stat().st_size for s in shards if s.exists()) / 1e9
+        sizes = m.get("files") or {}
+        use_pieces = bool(shutil.which("curl"))
+        on_disk = sum(shard_bytes(s, sizes.get(hf_name(m, s)), include_pieces=use_pieces) for s in shards) / 1e9
         need = max(0.0, m["download_gb"] - on_disk) + INTEL_GLM_DISK_SPARE_GB
         free = shutil.disk_usage(existing(d)).free / 1e9
         if free < need:
@@ -4737,10 +4739,18 @@ def hf_token() -> str | None:
     return t or None
 
 
-# curl's part of every model download: resume a file where it stopped, and give up on a connection that stalls (under
+# curl's part of every model download: resume where it stopped, and give up on a connection that stalls (under
 # 1 KB/s for a minute) so it is run again instead of hanging
-CURL_RESUME = ["-C", "-", "--speed-limit", "1024", "--speed-time", "60", "--connect-timeout", "30"]
-DL_JOBS = 4         # files fetched at once (Hugging Face sends several streams faster than one)
+CURL_STALL = ["--speed-limit", "1024", "--speed-time", "60", "--connect-timeout", "30"]
+CURL_RESUME = ["-C", "-"] + CURL_STALL
+# Hugging Face's CDN gives every connection a speed of its own, and some stay near 2 MB/s for as long as they run, so
+# a model is fetched over DL_STREAMS connections at once (it was 4 files, one connection each - and one connection
+# for a model that is a single file).  A file that is one of few big ones is cut into pieces (piece_count), each
+# fetched into a <file>.part<start> file beside it and appended to the file as soon as it is whole (join_pieces);
+# measured on one line, 16 connections reached its full 100 MB/s where a throttled one got 2 MB/s
+DL_STREAMS = 16
+DL_PIECE = 512 << 20     # a piece is under this (the file and the piece being appended hold its bytes twice)
+DL_SEG_MIN = 64 << 20     # and at least this: what is left of a file under it is one stream
 DL_STUCK = 30       # runs of curl in a row that add nothing to a file before the setup gives up on it
 
 
@@ -4755,15 +4765,233 @@ def curl_drops_auth(curl: str) -> bool:
     return v >= (7, 58)
 
 
+def final_http_headers(text: str) -> tuple[int | None, str]:
+    """The last response in curl's header output, after redirects and any proxy or interim responses."""
+    blocks = text.replace("\r\n", "\n").strip().split("\n\n")
+    for headers in reversed(blocks):
+        status = re.match(r"HTTP/\S+\s+(\d{3})\b", headers)
+        if status:
+            return int(status[1]), headers
+    return None, blocks[-1]
+
+
+def http_size(url: str, auth: Path | None = None) -> int | None:
+    """A file's size as its server tells it (curl's HEAD, redirects followed); None when it does not say."""
+    cmd = ["curl", "-sS", "-I", "-L", "--fail", "--connect-timeout", "30"]
+    if auth:
+        cmd += ["-H", f"@{auth}"]
+    try:
+        out = subprocess.run(cmd + [url], capture_output=True, encoding="iso-8859-1", timeout=60, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    status, headers = final_http_headers(out.stdout)
+    if status != 200 and not url.lower().startswith("file:"):
+        return None
+    length = re.search(r"(?im)^content-length:[ \t]*(\d+)[ \t]*$", headers)
+    return int(length[1]) if length else None
+
+
+def piece_count(left: int, files: int) -> int:
+    """The pieces a file with `left` bytes still to come is fetched in, `files` being the files still to come: enough
+    that the files together keep DL_STREAMS connections busy, none over DL_PIECE or under DL_SEG_MIN.  1: one
+    connection into the file itself (little left of it, or files enough to fill the connections)."""
+    if left < DL_SEG_MIN or files >= DL_STREAMS:
+        return 1
+    return max(1, min(max(-(-DL_STREAMS // files), -(-left // DL_PIECE)), left // DL_SEG_MIN))
+
+
+def split_of(have: int, want: int, n: int) -> list[tuple[int, int]]:
+    """n pieces, as even as can be, covering a file's bytes from `have` to `want`: [(the byte each starts at, the
+    byte it ends at)]."""
+    return [(have + (want - have) * i // n, have + (want - have) * (i + 1) // n) for i in range(n)]
+
+
+def part_path(s: Path, start: int) -> Path:
+    """A file's piece, its bytes from `start` on while it is fetched: beside the file (a shard that is a link: beside
+    what it points to, so on the disk the file itself is written to)."""
+    real = Path(os.path.realpath(s))
+    return real.with_name(f"{real.name}.part{start}")
+
+
+def parts_of(s: Path) -> list[tuple[int, Path]]:
+    """A file's pieces on disk, in the order they are joined: [(the byte each starts at, its file)]."""
+    real = Path(os.path.realpath(s))
+    out = []
+    try:
+        for p in real.parent.iterdir():
+            m = re.fullmatch(re.escape(real.name) + r"\.part(\d+)", p.name)
+            if m:
+                out.append((int(m[1]), p))
+    except OSError:
+        pass
+    return sorted(out)
+
+
+def bytes_of(path: Path) -> int:
+    """A file's size, 0 when it is not there."""
+    try:
+        return path.stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
+def piece_headers(p: Path) -> Path:
+    return p.with_name(p.name + ".headers")
+
+
+def piece_response(p: Path, start: int, size: int, want: int | None,
+                   end: int | None = None) -> tuple[int | None, bool]:
+    """Check a ranged response before using its bytes. A header file left by an interrupted curl is checked on restart."""
+    try:
+        text = piece_headers(p).read_text(encoding="iso-8859-1")
+    except FileNotFoundError:
+        return None, True  # a previously checked piece, a file:// transfer or a piece from an older Maya
+    status, headers = final_http_headers(text)
+    detail = re.search(r"(?im)^content-range:[ \t]*bytes (\d+)-(\d+)/(\d+|\*)[ \t]*$", headers)
+    if status != 206 or not detail:
+        return status, False
+    first, last = int(detail[1]), int(detail[2])
+    total = int(detail[3]) if detail[3] != "*" else want
+    return status, (first == start and start <= last and size <= last - start + 1 and
+                    (total is None or last < total) and (want is None or total == want) and
+                    (end is None or last == end - 1))
+
+
+def settle_piece(p: Path, start: int, want: int, end: int | None = None) -> tuple[int | None, bool]:
+    size = bytes_of(p)
+    status, valid = piece_response(p, start, size, want, end)
+    valid = valid and start < want and size <= (want if end is None else end) - start
+    if not valid:
+        p.unlink(missing_ok=True)
+    piece_headers(p).unlink(missing_ok=True)
+    return status, valid
+
+
+def shard_bytes(s: Path, want: int | None = None, *, include_pieces: bool = True) -> int:
+    """Bytes that can be reused for this shard, including pieces on its drive that have yet to be joined."""
+    have = bytes_of(s)
+    if want is not None and have >= want:
+        return have if have == want else 0
+    if not include_pieces:
+        return have
+    parts = parts_of(s)
+    total = have
+    for i, (start, p) in enumerate(parts):
+        end = parts[i + 1][0] if i + 1 < len(parts) else want
+        size = bytes_of(p)
+        usable = start + size - max(start, have)
+        if usable > 0 and (end is None or start + size <= end) and piece_response(p, start, size, want)[1]:
+            total += usable
+    return total
+
+
+def join_pieces(s: Path, want: int, writing: set[Path] | frozenset[Path] = frozenset()) -> bool:
+    """Appends a file's next whole piece to it - one a call - and deletes the piece; True when one was appended
+    (more may follow), False when there is none to append now.  A piece already in the file (one whose deleting
+    failed: Windows, a program still had it open) is skipped and dropped when it can be.  A join stopped half way
+    (Ctrl+C, a restart) loses nothing: the piece being appended is still there, whole, and the file holds its first
+    bytes, so what is left of it starts at the file's size less the byte the piece starts at."""
+    parts = parts_of(s)
+    for i, (start, p) in enumerate(parts):
+        have, end = bytes_of(s), (parts[i + 1][0] if i + 1 < len(parts) else want)
+        if have < start or p in writing:
+            return False
+        if have >= end:                             # (in the file already, its deleting failed: dropped now, or later)
+            try:
+                p.unlink()
+            except OSError:
+                pass
+            continue
+        if bytes_of(p) != end - start:               # (still coming)
+            return False
+        with open(s, "ab") as f, open(p, "rb") as g:
+            if have > start:                        # (partly appended before: the rest of it)
+                g.seek(have - start)
+            for b in iter(lambda: g.read(64 << 20), b""):
+                f.write(b)
+            f.flush()
+            os.fsync(f.fileno())                    # (the piece goes next: its bytes are in the file for good)
+        try:
+            p.unlink()
+        except OSError:
+            pass                                    # (dropped by a later join, or by drop_pieces)
+        return True
+    return False
+
+
+def file_pieces(s: Path, want: int, files: int) -> list[tuple[int, int]]:
+    """How a file's missing bytes are fetched, `want` being its size: [(the byte each piece starts at, the byte it
+    ends at)], or [] for one stream into the file itself.  The pieces an earlier run left are kept - each is whole
+    as far as it goes, and a partly one is continued by a piece starting where it ends (gap_at); a file with none
+    has what is left of it cut by piece_count."""
+    for start, p in parts_of(s):
+        settle_piece(p, start, want)
+    join_pieces(s, want)                              # (a join stopped half way: gone on with)
+    parts = parts_of(s)
+    have = bytes_of(s)
+    starts = [start for start, _ in parts]
+    if have == want:
+        return []
+    if starts:
+        if starts[0] > have:
+            starts.insert(0, have)
+        ranges = []
+        for start, end in zip(starts, starts[1:] + [want]):
+            gap = gap_at(s, start, end)
+            count = -(-(end - gap) // DL_PIECE)
+            if count <= 1:
+                ranges.append((start, end))
+            else:
+                if start < gap:
+                    ranges.append((start, gap))
+                ranges.extend(split_of(gap, end, count))
+        return ranges
+    n = piece_count(want - have, files)
+    return split_of(have, want, n) if n > 1 else []
+
+
+def gap_at(s: Path, a: int, end: int) -> int:
+    """Where a file's bytes from `a` to `end` are still to be fetched from.  Every piece there is whole as far as
+    it goes: a curl that stopped left what it got, and the next piece continues after it - so: the end of the last
+    one; `end` once the pieces cover it all.  (curl fetches a range into a new file each time: -r, never -C, which
+    would go on to the file's end.)"""
+    have = min(bytes_of(s), end)
+    while a < end:
+        p = part_path(s, a)
+        n = bytes_of(p)
+        if a + n > end:                               # (more than its share: its tail is wrong - dropped, fetched anew)
+            p.unlink(missing_ok=True)
+            n = 0
+        if n:
+            a += n
+        elif a < have:                                 # (an earlier piece was already appended and deleted)
+            a = have
+        else:
+            break
+    return a
+
+
+def drop_pieces(s: Path) -> None:
+    """A whole file's pieces, left by a join that could not delete its last one: gone."""
+    for _, p in parts_of(s):
+        try:
+            p.unlink()
+            piece_headers(p).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def fetch_files(m: dict, shards: list, missing: list, urls: dict) -> None:
-    """The missing files with curl, DL_JOBS at a time, each resumed where it stopped and run again whenever its
-    connection drops or stalls - a download stopped half way (a dropped line, Ctrl+C, a restart) loses nothing: the
-    next run continues every file from its size on disk.  One line says how far the model is.  A gated repo's ("gated"):
-    the token in an Authorization header, read by curl from a file only the user can read (not on its command line)."""
-    want = {s: (m.get("files") or {}).get(hf_name(m, s)) for s in shards}
+    """Fetch missing files over up to DL_STREAMS connections and resume from saved bytes after a drop or restart.
+    Large files come in pieces when the server supports ranges. Join each piece as soon as the preceding bytes are
+    in place. A gated repo's token is sent through an Authorization header file."""
+    published = {s: (m.get("files") or {}).get(hf_name(m, s)) for s in shards}
+    want = published.copy()
     auth = None
     token = hf_token() if m.get("gated") else None
-    queue, running = list(missing), {}
+    queue, running, joining = [], {}, set()   # joining: files with a whole piece to append (one a second each, while
+                                              # curls run: they are watched meanwhile)
+    whole_file_progress = {}  # files whose server refused ranges, and the most bytes any attempt has reached
     try:   # (from here: whatever happens, the finally removes the token's file)
         if token:
             import tempfile
@@ -4771,52 +4999,139 @@ def fetch_files(m: dict, shards: list, missing: list, urls: dict) -> None:
             fd = os.open(auth, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(f"Authorization: Bearer {token}\n")
-        total = sum(want.values()) if all(want.values()) else m.get("download_gb", 0) * 1e9
-        size = lambda s: s.stat().st_size if s.exists() else 0   # noqa: E731
-        stuck, after, start_size = {s: 0 for s in missing}, {s: 0.0 for s in missing}, {}
-        t0, base, last = time.time(), sum(size(s) for s in shards), 0.0
-        while queue or running:
+        for s in shards:
+            if want[s] is not None and bytes_of(s) == want[s]:   # (whole: a piece its join could not delete)
+                drop_pieces(s)
+        for s in missing:
+            if want[s] is None:                            # (a GGUF the table lists by sha256 only)
+                reported = http_size(urls[s], auth)
+                if reported and reported >= bytes_of(s):
+                    want[s] = reported
+            elif bytes_of(s) > want[s]:                     # (a published size: its tail is wrong - start over)
+                drop_pieces(s)
+                Path(os.path.realpath(s)).unlink()
+        plan = {s: file_pieces(s, want[s], len(missing)) if want[s] is not None else [] for s in missing}
+        jobs = {s: [(s, i) for i in range(len(plan[s]))] or [(s, -1)]  # (-1: the file, one stream)
+                for s in missing if not (want[s] == bytes_of(s) and s.exists())}
+        queue = [js[i] for i in range(max(map(len, jobs.values()), default=0)) for js in jobs.values() if i < len(js)]
+
+        def held():
+            return sum(shard_bytes(s, published[s], include_pieces=bool(plan.get(s)) and s not in whole_file_progress)
+                       for s in shards)
+
+        stuck, after, launched = {}, {}, {}          # launched: a piece's job -> the byte its curl fetched from
+        t0, base, last = time.time(), held(), 0.0
+        while queue or running or joining:
             now = time.time()
-            for s in [q for q in queue if after[q] <= now][:max(0, DL_JOBS - len(running))]:
-                queue.remove(s)
-                start_size[s] = size(s)
-                cmd = ["curl", "-sS", "-L", "--fail"] + (["-H", f"@{auth}"] if auth else []) + CURL_RESUME + \
-                    ["-o", str(s), urls[s]]
-                running[s] = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                              stderr=subprocess.PIPE)
+            for job in [q for q in queue if after.get(q, 0) <= now][:max(0, DL_STREAMS - len(running))]:
+                queue.remove(job)
+                s, i = job
+                b = gap_at(s, *plan[s][i]) if i >= 0 else bytes_of(s)   # where the rest is fetched from
+                if i >= 0 and b == plan[s][i][1]:      # (whole, from an earlier run)
+                    joining.add(s)
+                    continue
+                launched[job] = b
+                cmd = ["curl", "-sS", "-L", "--fail"] + (["-H", f"@{auth}"] if auth else [])
+                if i < 0:
+                    cmd += (CURL_STALL if s in whole_file_progress else CURL_RESUME) + ["-o", str(s)]
+                else:
+                    end = plan[s][i][1]
+                    target = part_path(s, b)
+                    cmd += CURL_STALL + ["--max-filesize", str(end - b + 1), "-r", f"{b}-{end - 1}", "-o", str(target)]
+                    if not urls[s].lower().startswith("file:"):
+                        # Keep the response headers with the piece until its byte range has been verified.
+                        headers = piece_headers(target)
+                        os.close(os.open(headers, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))
+                        target.touch()
+                        cmd += ["--suppress-connect-headers", "--dump-header", str(headers)]
+                running[job] = subprocess.Popen(cmd + [urls[s]], stdin=subprocess.DEVNULL,
+                                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             time.sleep(1)
-            for s, p in list(running.items()):
+            fallback = set()
+            for job, p in list(running.items()):
                 rc = p.poll()
                 if rc is None:
                     continue
-                del running[s]
+                del running[job]
                 err = (p.communicate()[1] or b"").decode(errors="replace").strip().splitlines()
-                have = size(s)
-                if want[s] is not None and have > want[s]:   # (more than the file: its tail is wrong - start it over)
-                    s.unlink()
-                    have = 0
-                if want[s] is None and rc == 0 or want[s] is not None and have == want[s]:
+                s, i = job
+                if s in fallback:
                     continue
-                stuck[s] = 0 if have > start_size[s] else stuck[s] + 1
-                if stuck[s] >= DL_STUCK:
+                if i < 0:                               # the file itself, over one connection
+                    end, have = published[s], bytes_of(s)
+                    if end is not None and have > end:  # (more than the file: its tail is wrong - start it over)
+                        Path(os.path.realpath(s)).unlink()
+                        have = 0
+                    if end is None and rc == 0:
+                        want[s] = have                  # (a HEAD size was only used to plan ranges)
+                        continue
+                    if end is not None and have == end and s.exists():
+                        continue
+                    if rc == 33 and launched[job] and s not in whole_file_progress:  # (curl could not resume)
+                        fallback.add(s)
+                        continue
+                    previous = whole_file_progress.get(s, launched[job])
+                    gain = have - previous
+                    if s in whole_file_progress:
+                        whole_file_progress[s] = max(have, previous)
+                else:                                   # a piece: what its curl got is kept, the rest fetched after it
+                    a, end = plan[s][i]
+                    start = launched[job]
+                    target = part_path(s, start)
+                    status, valid = settle_piece(target, start, want[s], end)
+                    if status in (200, 416) or status == 206 and not valid:
+                        fallback.add(s)
+                        continue
+                    if gap_at(s, a, end) == end:
+                        joining.add(s)
+                        continue
+                    gain = bytes_of(target)
+                stuck[job] = 0 if gain > 0 else stuck.get(job, 0) + 1
+                if stuck[job] >= DL_STUCK:
                     S.progress()
-                    fail(f"the download of {s.name} keeps stopping without progress "
-                         f"({err[-1] if err else f'curl exit code {rc}'})",
+                    fail(f"the download of {s.name}{' (piece ' + str(i + 1) + ')' if i >= 0 else ''} keeps stopping "
+                         f"without progress ({err[-1] if err else f'curl exit code {rc}'})",
                          f"check the connection, then run {ME} --download-model again: it continues where it stopped")
-                after[s] = time.time() + min(60, 5 * stuck[s])   # (again at once after progress, slower when stuck)
-                queue.append(s)
-            if time.time() - last > 2 or not (queue or running):
+                after[job] = time.time() + min(60, 5 * stuck[job])   # (again at once after progress, slower when stuck)
+                queue.append(job)
+            if fallback:
+                for job in list(running):
+                    if job[0] in fallback:
+                        p = running.pop(job)
+                        p.terminate()
+                        p.communicate()
+                queue = [job for job in queue if job[0] not in fallback]
+                for s in fallback:
+                    joining.discard(s)
+                    drop_pieces(s)
+                    whole_file_progress[s] = 0
+                    stuck.pop((s, -1), None)
+                    after.pop((s, -1), None)
+                    queue.append((s, -1))
+            writing = {part_path(s, launched[s, i]) for s, i in running if i >= 0 and s in joining}
+            while joining:
+                for s in list(joining):
+                    if not join_pieces(s, want[s], writing):
+                        joining.discard(s)
+                if running:  # let curl run between joins, and drain the remaining pieces once it finishes
+                    break
+            if time.time() - last > 2 or not (queue or running or joining):
                 last = time.time()
-                have = sum(size(s) for s in shards)
+                have = held()
+                total = sum(want.values()) if all(want.values()) else m.get("download_gb", 0) * 1e9
                 rate = (have - base) / max(1e-3, last - t0)
                 eta = (total - have) / rate if rate > 0 and total > have else 0
                 left = f" · {int(eta // 3600)} h {int(eta % 3600 // 60):02d} min left" if eta else ""
                 share = f" ({100 * have / total:.0f}%)" if total else ""
                 S.progress(f"{have / 1e9:.1f} / {total / 1e9:.1f} GB{share} · {rate / 1e6:.0f} MB/s{left} · "
-                         f"{len(running)} files at once", have / total if total else None)
+                         f"{len(running)} connections", have / total if total else None)
+        for s in missing:                               # (whole now: a piece its join could not delete is dropped)
+            if want[s] is None or bytes_of(s) == want[s]:
+                drop_pieces(s)
     finally:
         for p in running.values():   # (stopped half way: no curl keeps writing behind the setup's back)
             p.terminate()
+            p.communicate()
         if auth is not None:
             auth.unlink(missing_ok=True)
             try:
@@ -4831,7 +5146,7 @@ def disk_of(path: Path):
     return os.stat(path).st_dev
 
 
-def linked_downloads(m: dict, d: Path, missing: list) -> dict:
+def linked_downloads(m: dict, d: Path, missing: list, *, include_pieces: bool = True) -> dict:
     """The part of a download that lands on another disk than d's: a shard that is a link (a symlink, on Windows too)
     to a file on that disk is written there, not into d.  {the folder it lands in: (GB free on that disk, GB still to
     download into it)}; only for the GGUFs whose shard sizes the manifest lists (m["files"])."""
@@ -4850,8 +5165,8 @@ def linked_downloads(m: dict, d: Path, missing: list) -> dict:
             where = existing(target.parent)
             if disk_of(where) == home:
                 continue
-            have = target.stat().st_size if target.exists() else 0
-            need = max(0, m["files"].get(hf_name(m, s), 0) - have) / 1e9
+            want = m["files"].get(hf_name(m, s), 0)
+            need = (want - shard_bytes(target, want, include_pieces=include_pieces)) / 1e9
             free = shutil.disk_usage(where).free / 1e9
         except (OSError, KeyError):
             continue
@@ -4866,12 +5181,13 @@ def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None) 
     m = m or glm_downloads()[quant]
     missing = [s for s in shards if file_incomplete(m, s)]
     urls = {s: file_url(m, hf_name(m, s)) for s in shards}
-    on_disk = sum(s.stat().st_size for s in shards if s.exists()) / 1e9
-    remaining = max(0.0, m["download_gb"] - on_disk)
     free = shutil.disk_usage(existing(d)).free / 1e9
     curl = shutil.which("curl")
     if curl and m.get("gated") and not curl_drops_auth(curl):   # (an old curl would send the token on to the CDN)
         curl = None
+    sizes = m.get("files") or {}
+    on_disk = sum(shard_bytes(s, sizes.get(hf_name(m, s)), include_pieces=bool(curl)) for s in shards) / 1e9
+    remaining = max(0.0, m["download_gb"] - on_disk)
     cmds = [["mkdir"] + ([] if WIN else ["-p"]) + [str(d)]] + \
         [["curl", "-L", "--fail", "--retry", "5"] + CURL_RESUME + ["-o", str(s), urls[s]] for s in missing]
     say(f"  {quant}: {m['about']}.")
@@ -4891,7 +5207,7 @@ def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None) 
     also = float(m.get("also_gb") or 0)   # (what the setup downloads after it, beside it: the space for both)
     if also:
         say(f"  Then {m.get('also_what', 'more files')}: {also:.0f} GB more.")
-    linked = linked_downloads(m, d, missing)   # (a shard that is a link to another disk lands on that disk)
+    linked = linked_downloads(m, d, missing, include_pieces=bool(curl))
     here = remaining - sum(need for _, need in linked.values())
     for where, (gb_free, need) in linked.items():
         say(f"    {need:.0f} GB of it, linked from there, into {where}   ({gb_free:.0f} GB free)")
