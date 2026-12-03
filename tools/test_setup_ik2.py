@@ -238,11 +238,14 @@ class Refusals(unittest.TestCase):
         ok = [card(24)]
         cases = [
             ("metal", False, 0, [], "NVIDIA and AMD GPUs only"),
-            ("hip", True, 0, [], "Linux only"),
+            ("hip", True, 2, [], "on AMD runs on one GPU"),
             ("hip", False, 2, [], "on AMD runs on one GPU"),
             ("hip", False, 0, [amd("gfx1030", 16)], "RDNA 3, 3.5 or 4"),
+            ("hip", True, 0, [amd("gfx1030", 16)], "RDNA 3, 3.5 or 4"),
             ("hip", False, 0, [amd("gfx1102", 8)], "12 GB of VRAM or more"),
+            ("hip", True, 0, [amd("gfx1102", 8)], "12 GB of VRAM or more"),
             ("hip", False, 0, [amd("gfx1151", 0.5, unified_memory=True, memory_gb=20)], "APU with 24 GB"),
+            ("hip", True, 0, [amd("gfx1151", 16, unified_memory=True, memory_gb=13)], "APU with 24 GB"),
             ("cuda", True, 2, ok, "two are Linux only"),
             ("cuda", False, 9, ok, "1 to 8 NVIDIA GPUs"),
             ("cuda", False, 3, [card(32), card(32, 1), card(6, 2, arch="86")], "on 3 GPUs needs 8 GB of VRAM or more"),
@@ -265,15 +268,17 @@ class Refusals(unittest.TestCase):
             self.assertIsNone(F.unsupported("cuda", False, 2, cards))   # (two cards: the split)
         for cards in ([card(32, arch="70"), card(32, 1, arch="70"), card(32, 2, arch="70")], []):
             self.assertIsNone(F.unsupported("cuda", False, 3, cards))   # (three: the split over all of them)
-        # (AMD on Linux: RDNA 3 / 3.5 / 4 from 12 GB - the offload path under 24 - or an APU whose shared memory
-        #  leaves 24 GB)
+        # (AMD on Linux and Windows: RDNA 3 / 3.5 / 4 from 12 GB - the offload path under 24 - or an APU whose
+        #  memory leaves 24 GB)
         for cards in ([amd("gfx1100", 24)], [amd("gfx1201", 32)], [amd("gfx1030", 16), amd("gfx1100", 24, 1)],
                       [amd("gfx1151", 0.5, unified_memory=True, memory_gb=168)], [amd("gfx1201", 16)],
                       [amd("gfx1101", 12)], []):
-            self.assertIsNone(F.unsupported("hip", False, 1, cards))
-            self.assertIsNone(F.unsupported("hip", False, 1, cards, 32.0))
+            for win in (False, True):
+                self.assertIsNone(F.unsupported("hip", win, 1, cards))
+                self.assertIsNone(F.unsupported("hip", win, 1, cards, 32.0))
         # (a 12 GB card with 8 GB of RAM: the experts it does not hold need the RAM)
         self.assertIn("RAM and VRAM together", F.unsupported("hip", False, 1, [amd("gfx1101", 12)], 8.0))
+        self.assertIn("RAM and VRAM together", F.unsupported("hip", True, 1, [amd("gfx1101", 12)], 8.0))
 
     def test_ram_and_vram_together(self):
         """No SSD tier (the owner's call): RAM + VRAM under the model is refused in one line naming the amount."""
@@ -293,8 +298,20 @@ class Refusals(unittest.TestCase):
                 out = refusal(lambda: maya.check_pc(a, "ik2"))
             self.assertIn(part, out)
             self.assertEqual(len([ln for ln in out.splitlines() if "[X]" in ln]), 1)
-        with patch.object(maya, "WIN", True):   # (Windows: AMD only - NVIDIA runs it as on Linux)
-            self.assertIn("Linux only", refusal(lambda: maya.check_pc(args(backend="hip"), "ik2")))
+        with patch.object(maya, "WIN", True):   # (Windows + AMD: two GPUs refused before probing hardware)
+            self.assertIn("on AMD runs on one GPU", refusal(lambda: maya.check_pc(args(backend="hip", gpus="0,1"), "ik2")))
+
+    def test_local_gguf_step(self):
+        """A user-selected local GGUF (drag-and-drop or Use a local model) is used directly without downloading."""
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            f = d / "Inkling-2-Mini-UD-Q4_K_XL.gguf"
+            f.write_bytes(b"x" * 1024)
+            a = args(ik2_local_gguf=str(f))
+            with patch.object(maya, "offer_download", side_effect=AssertionError("should not download")), \
+                    patch.object(maya, "step", lambda *x: None), patch.object(maya, "ok", lambda *x: None), \
+                    patch.object(maya, "rotational", return_value=False):
+                self.assertEqual(maya.ik2_model_step(a, d, d), f)
 
     def test_windows_vram_measured(self):
         """Windows + NVIDIA: the card as CUDA gets it (an RTX 3050 8 GB: 7.0 GiB free), measured, kept per PC, card

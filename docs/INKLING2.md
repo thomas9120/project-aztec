@@ -661,12 +661,15 @@ system has available, less max(8 GiB, 10%), as the GPU's room, and keeps every e
 time): mode A only by default - the resident path's expert kernels, so the same greedy answers as with every expert in
 VRAM; lane parity (`IK2_LANE=1`) sums in other bits there and is a test option. Run on a Radeon 8065S (Ubuntu, ROCm
 7.1), also set as a 12 and a 16 GB card (`IK2_VRAM_GB`: on an APU the free figures are capped, no ballast).
-Under Windows a user ran it on a Radeon AI PRO R9700 (`gfx1201`, 32 GB, Windows 10, AMD's ROCm 7.14.1 SDK wheels):
-`ik2_kernels_test` passes, and greedy decode after a 4,025-token prompt ran at 86 tok/s, after 65,450 tokens at 70 (FP8
-cache, the CLI). On Windows the engine is built with ROCm's clang as the other HIP engines there;
-`tools\hip\build_ik2_windows.bat` builds it alone (and copies the SDK's HIP runtime next to it - Windows would otherwise
-load the driver's from System32 first). The setup does not offer Inkling 2 on AMD under Windows yet (tools/ik2_fit.py):
-a config of one's own runs it, with `"lib_dirs"` naming the SDK's `bin`.
+Under Windows it has been run on a Radeon AI PRO R9700 (`gfx1201`, 32 GB, Windows 10, AMD's ROCm 7.14.1 SDK wheels:
+`ik2_kernels_test` passes, greedy decode after a 4,025-token prompt at 86 tok/s, after 65,450 tokens at 70, FP8 cache)
+and on a Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`, Strix Halo, Windows 11, TheRock ROCm: `ik2_kernels_test`,
+`ik2_rdna_iq_test`, `ik2_rdna_pf_test`, `ik2_rdna_at_test`, `ik2_cpu_test`, and `ik2_tier_test` all pass; greedy decode
+at ~38.4 tok/s on UD-Q4_K_XL with all experts resident in VRAM; offload path also verified with `IK2_VRAM_GB=12`). On
+Windows the engine is built with ROCm's clang as the other HIP engines there (`START-MAYA.bat --backend hip --setup
+--model inkling-2-mini`, or `tools\hip\build_ik2_windows.bat` to build it alone, which copies the SDK's HIP runtime
+next to it - Windows would otherwise load the driver's from System32 first). On a Windows APU, `maya-ik2` caps its
+planned GPU room to DXGI's dedicated video memory and available Windows commit (less max(8 GiB, 10% of RAM)).
 
 **Defaults.** Thinking Machines' `generation_config.json`: temperature 1.0 (no top_p, no top_k: 1.0 and off).
 Thinking is the template's `reasoning_effort`, a name or a number in [0.0, 0.99]: `none` 0.0, `minimal` 0.1, `low`

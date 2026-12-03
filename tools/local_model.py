@@ -52,6 +52,7 @@ GGUF_ARCH_MAP = {
     "qwen4exp": ("qwen", "Qwen-3.8-Flash-Next", None),
     "hy_v4_flash": ("hy4", "Hy4-Flash", None),
     "inkling2": ("ik2", "Inkling 2", None),
+    "inkling2_loop": ("ik2", "Inkling 2", "mini"),
     "bailingmoe3": ("ling", "Ling-3.2-air", None),
 }
 

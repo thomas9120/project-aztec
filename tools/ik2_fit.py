@@ -325,7 +325,7 @@ def recommended_context(vram_gb: float, kv: str = DEFAULT_KV, model: str = "mini
 
 
 def amd_unsupported(cards: list, ram_gb: float = 0.0, model: str = "mini") -> str | None:
-    """The AMD half of unsupported(): maya-ik2's HIP build (Linux) runs on RDNA 3 / 3.5 / 4 (gfx11 / gfx12: its prompt
+    """The AMD half of unsupported(): maya-ik2's HIP build (Linux and Windows) runs on RDNA 3 / 3.5 / 4 (gfx11 / gfx12: its prompt
     kernels are the matrix cores') - a card of 12 GB or more (under 24 GB the offload path: the experts it does not
     hold in RAM, as on NVIDIA), or an APU whose memory is the RAM with every expert in it ("unified_memory": its
     "memory_gb", what the engine may take of it).  cards: {"arch": "gfx1151", "vram_gb", ...}; ram_gb: the PC's RAM
@@ -432,9 +432,6 @@ def _unsupported(backend: str, windows: bool, gpus_asked: int, cards: list, ram_
             return "Inkling 2 Mini on Intel runs on one GPU for now: pick one (--gpu N)"
         return None
     if backend == "hip":
-        if windows:
-            return ("Inkling 2 Mini on AMD runs on Linux only for now (its engine is not built for AMD on Windows "
-                    "yet)")
         if gpus_asked > 1:
             return "Inkling 2 Mini on AMD runs on one GPU for now: pick one (--gpu N)"
         return amd_unsupported(cards, ram_gb, model)

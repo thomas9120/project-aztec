@@ -228,12 +228,15 @@ def ik2_vram_gb(cfg: dict) -> float:
     got = (cfg.get("installer") or {}).get("ik2_vram_gb")
     if not hip and sys.platform == "win32" and isinstance(got, (int, float)) and got > 0:
         return min(vram, float(got)) if vram else float(got)   # (Windows: as CUDA gets the card, the setup measured)
-    if ik2_apu(cfg, card) and hasattr(os, "sysconf"):
-        try:
-            ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9
-        except (ValueError, OSError):
-            return vram
-        vram = max(vram, ram) - max(8.0, 0.1 * ram)
+    if ik2_apu(cfg, card):
+        if sys.platform == "win32":
+            return max(vram - 3.0, 0.0) if vram else 0.0   # (Windows APU: HIP's GPU share less 3 GiB desktop reserve)
+        if hasattr(os, "sysconf"):
+            try:
+                ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9
+            except (ValueError, OSError):
+                return vram
+            vram = max(vram, ram) - max(8.0, 0.1 * ram)
     return vram
 
 
