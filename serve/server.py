@@ -59,6 +59,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
+import local_model  # noqa: E402  (tools/) inspect, discover and pick local GGUF/EXL3 models
 from serve import ds4_vision, gpu_map, hy4_vision, ling_vision, loop_guard, mm3_vision, model_api, model_pull, models, savings  # noqa: E402
 from serve import attach, mixed_gpus  # noqa: E402
 from serve import glm_link  # noqa: E402  GLM on an AMD APU + an NVIDIA card ("mixed_gpus")
@@ -3886,6 +3887,73 @@ class Service:
         cfg = models.read(Path(self.config_path)) if self.config_path else None
         return self.pull_slot().start(ident, cfg).snapshot()
 
+    def _serialize_local_model(self, m: dict, cfgs: list[Path]) -> dict:
+        matched = local_model.match_existing_config(m, cfgs)
+        return {
+            "family": m["family"],
+            "sub": m.get("sub"),
+            "format": m["format"],
+            "label": m["label"],
+            "quant": m.get("quant"),
+            "display_quant": m["display_quant"],
+            "summary": m["summary"],
+            "path": str(m["path"]),
+            "dir": str(m["dir"]),
+            "shards_have": m["shards_have"],
+            "shards_total": m["shards_total"],
+            "missing_shards": list(m["missing_shards"]),
+            "complete": bool(m["complete"]),
+            "size_bytes": int(m["size_bytes"]),
+            "size_gb": round(float(m["size_gb"]), 2),
+            "has_mmproj": bool(m.get("has_mmproj")),
+            "config": matched.name if matched is not None else None,
+        }
+
+    def inspect_local(self, raw_path) -> dict:
+        """Inspect a local .gguf file or model folder without hashing files, for the Models page."""
+        text = str(raw_path or "").strip()
+        if not text:
+            raise ValueError("enter a path to a .gguf file or a model folder")
+        res = local_model.inspect_path(text, root=ROOT)
+        cfgs = models.config_paths(self.models_root())
+        return {
+            "ok": bool(res["ok"]),
+            "error": res.get("error"),
+            "models": [self._serialize_local_model(m, cfgs) for m in res.get("models") or []],
+        }
+
+    def browse_local(self, kind: str = "folder") -> dict:
+        """Open the native OS folder or .gguf file picker on this PC and inspect the chosen path."""
+        mode = "file" if str(kind or "").lower() == "file" else "folder"
+        dirs = models.models_dirs(self.models_root())
+        init = dirs[0] if dirs else None
+        picked = local_model.pick_native_path(mode, initial_dir=init)
+        if not picked:
+            return {"cancelled": True, "path": None, "inspect": None}
+        return {"cancelled": False, "path": picked, "inspect": self.inspect_local(picked)}
+
+    def setup_local_model(self, raw_path) -> dict:
+        """Start maya.py --setup --local <path> in the background Puller slot."""
+        text = str(raw_path or "").strip()
+        if not text:
+            raise ValueError("choose a local model folder or .gguf file first")
+        res = local_model.inspect_path(text, root=ROOT)
+        if not res["ok"]:
+            raise ValueError(res.get("error") or f"no supported model found at {text}")
+        if len(res["models"]) > 1:
+            raise ValueError("that folder holds several models: pick one of them from the scan list")
+        m = res["models"][0]
+        if m["missing_shards"]:
+            miss = m["missing_shards"]
+            shown = ", ".join(miss[:4]) + (f" and {len(miss) - 4} more" if len(miss) > 4 else "")
+            raise ValueError(f"{m['summary']} is missing {len(miss)} shard(s): {shown}")
+        cfg = models.read(Path(self.config_path)) if self.config_path else None
+        hook = os.environ.get("MAYA_LOCAL_SETUP_COMMAND")
+        cmd_fn = (lambda p, _c: [a.replace("{path}", str(p)) for a in json.loads(hook)]) if hook else None
+        pull = self.pull_slot().start_local(m["path"], m["summary"], cfg, command=cmd_fn)
+        cfgs = models.config_paths(self.models_root())
+        return {"pull": pull.snapshot(), "model": self._serialize_local_model(m, cfgs)}
+
     def delete_installed(self, name) -> dict:
         """DELETE /api/delete and the Models page: the model's config and its own files (models.delete_plan
         never lists a file another config runs from).  Not the running model, not during a download."""
@@ -7170,7 +7238,9 @@ def make_handler(svc: Service):
             elif path == "/api/models":
                 # the Models page: the configs the setup wrote, the running one, each one's engine settings
                 if self._authorized():
-                    self._json(200, svc.models_info())
+                    info = svc.models_info()
+                    info["can_browse"] = self._is_loopback() and local_model.native_picker_available()
+                    self._json(200, info)
             elif path == "/api/savings":
                 # the sidebar's Saved: what the model's own API would have charged for the same tokens, per model
                 if self._authorized():
@@ -7319,7 +7389,8 @@ def make_handler(svc: Service):
                 if path == "/api/turbo":
                     self._turbo()
                     return
-                if path in ("/api/models/settings", "/api/models/switch", "/api/models/delete", "/api/models/leftovers"):
+                if path in ("/api/models/settings", "/api/models/switch", "/api/models/delete", "/api/models/leftovers",
+                            "/api/models/inspect", "/api/models/browse", "/api/models/setup-local"):
                     self._models(path.rsplit("/", 1)[1])
                     return
                 if path == "/api/savings/reset":
@@ -7507,10 +7578,20 @@ def make_handler(svc: Service):
                 return
             self._json(202, out)
 
+        def _is_loopback(self) -> bool:
+            ip = self.client_address[0] if self.client_address else ""
+            return ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
         def _models(self, what: str):
             # They change which model runs, or how, for every client: only the app's own page
             body = self._body()
             if not self._own_page("models can be changed"):
+                return
+            if what == "browse" and not self._is_loopback():
+                self._json(403, {"error": {"message": "the native folder picker is only available from this PC"}})
+                return
+            if what in ("inspect", "setup-local") and not svc.api_key and not self._is_loopback():
+                self._json(403, {"error": {"message": "set an API key to inspect or set up local models over the network"}})
                 return
             try:
                 req = json.loads(body or b"{}")
@@ -7523,12 +7604,20 @@ def make_handler(svc: Service):
                                            req.get("then"))
                 elif what == "leftovers":
                     out = svc.delete_leftover(req.get("path"))
+                elif what == "inspect":
+                    out = svc.inspect_local(req.get("path"))
+                elif what == "browse":
+                    out = svc.browse_local(req.get("kind") or "folder")
+                elif what == "setup-local":
+                    out = svc.setup_local_model(req.get("path"))
                 else:
                     out = svc.model_settings(req.get("file"), req.get("settings") or {}, bool(req.get("dry_run")))
             except (TypeError, ValueError, OSError) as e:
-                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                code = 409 if what == "setup-local" and svc.pull_slot().busy() else 400
+                self._json(code, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
             self._json(200 if what in ("delete", "leftovers") and not out.get("deleting")
+                       or what in ("inspect", "browse")
                        or (what == "settings" and req.get("dry_run")) else 202, out)
 
         def _turbo(self):

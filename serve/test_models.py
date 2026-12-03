@@ -1716,5 +1716,100 @@ class Ablate(unittest.TestCase):
         self.assertNotIn("--ablate", M.ablate_args(cfg, list(cfg["args"])))
 
 
+class LocalModelsPage(Served):
+    """Phase 3 Models page routes: /api/models/inspect, /api/models/browse, /api/models/setup-local, and
+    auto-recognized leftover model folders."""
+
+    def _write_gguf(self, path: Path, arch: str = "glm5-next") -> Path:
+        import struct
+        key = b"general.architecture"
+        val = arch.encode("utf-8")
+        kv = struct.pack("<Q", len(key)) + key + struct.pack("<I", 8) + struct.pack("<Q", len(val)) + val
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(struct.pack("<IIQQ", 0x46554747, 3, 1, 1) + kv + b"\x00" * 2048)
+        return path
+
+    def test_inspect_and_origin_check(self):
+        g = self._write_gguf(self.d / "DropIn" / "GLM-5.3-Flash-Custom.gguf", "glm5-next")
+        s, _ = self.req("POST", "/api/models/inspect", {"path": str(g.parent)},
+                        {"Origin": "http://elsewhere.example"})
+        self.assertEqual(s, 403)
+        s, out = self.req("POST", "/api/models/inspect", {"path": str(g.parent)})
+        self.assertEqual(s, 200)
+        self.assertTrue(out["ok"])
+        self.assertEqual(len(out["models"]), 1)
+        m = out["models"][0]
+        self.assertEqual((m["family"], m["format"], m["complete"]), ("glm", "gguf", True))
+        self.assertIsNone(m["config"])
+        # Unsupported architecture returns ok=False with a clear error message
+        bad = self._write_gguf(self.d / "Bad" / "llama.gguf", "llama")
+        s, out2 = self.req("POST", "/api/models/inspect", {"path": str(bad)})
+        self.assertEqual((s, out2["ok"]), (200, False))
+        self.assertIn("llama", out2["error"])
+
+    def test_browse_native_picker_and_loopback_gate(self):
+        from serve import server as SRV
+        g = self._write_gguf(self.d / "Picked" / "Ling-3.2-air-Custom.gguf", "bailingmoe3")
+        with mock.patch.object(SRV.local_model, "native_picker_available", return_value=True), \
+                mock.patch.object(SRV.local_model, "pick_native_path", return_value=str(g.parent)) as pick:
+            s, info = self.req("GET", "/api/models")
+            self.assertEqual((s, info["can_browse"]), (200, True))
+            s, out = self.req("POST", "/api/models/browse", {"kind": "folder"})
+        self.assertEqual(s, 200)
+        self.assertFalse(out["cancelled"])
+        self.assertEqual(out["path"], str(g.parent))
+        self.assertEqual(out["inspect"]["models"][0]["family"], "ling")
+        pick.assert_called_once()
+        # Cancelled dialog
+        with mock.patch.object(SRV.local_model, "pick_native_path", return_value=None):
+            s, out2 = self.req("POST", "/api/models/browse", {"kind": "file"})
+        self.assertEqual((s, out2["cancelled"]), (200, True))
+
+    def test_leftover_folder_recognized_as_local_model(self):
+        models_dir = self.d / "models"
+        models_dir.mkdir(exist_ok=True)
+        # Update the running config to know about models_dir
+        cfg_p = Path(self.svc.config_path)
+        cfg = json.loads(cfg_p.read_text())
+        cfg.setdefault("installer", {})["models_dir"] = str(models_dir)
+        cfg_p.write_text(json.dumps(cfg))
+        drop = self._write_gguf(models_dir / "Ling-Custom" / "Ling-3.2-air-Custom.gguf", "bailingmoe3")
+        with mock.patch.object(M, "LEFTOVER_MIN", 100):
+            s, info = self.req("GET", "/api/models")
+        self.assertEqual(s, 200)
+        item = next((i for i in info["leftovers"]["items"] if i["name"] == "Ling-Custom"), None)
+        self.assertIsNotNone(item)
+        self.assertEqual(item["local_model"]["family"], "ling")
+        self.assertTrue(item["local_model"]["complete"])
+        self.assertEqual(Path(item["local_model"]["path"]).resolve(), drop.parent.resolve())
+
+    def test_setup_local_runs_puller_and_tracks_steps(self):
+        from serve import model_pull
+        g = self._write_gguf(self.d / "RunLocal" / "GLM-5.3-Flash-Custom.gguf", "glm5-next")
+        script = "print('=== Step 6: building pack ===', flush=True); print('done', flush=True)"
+        cmd = [sys.executable, "-c", script, "{path}"]
+        with mock.patch.dict(os.environ, {"MAYA_LOCAL_SETUP_COMMAND": json.dumps(cmd)}):
+            s, out = self.req("POST", "/api/models/setup-local", {"path": str(g.parent)})
+            self.assertEqual(s, 202)
+            self.assertEqual(out["pull"]["kind"], "local")
+            # Wait for the tiny child process to finish
+            slot = self.svc.pull_slot()
+            slot.current.proc.wait(timeout=10)
+            for _ in range(50):
+                snap = slot.snapshot()
+                if snap["state"] == "success":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(snap["state"], "success")
+            self.assertEqual(snap["kind"], "local")
+            self.assertEqual(snap["percent"], 75)   # Step 6 / 8 -> 75%
+        # Verify local_setup_command includes --local, --models-dir, --backend
+        built = model_pull.local_setup_command(g.parent, {"backend": "hip", "installer": {"models_dir": "D:/M"}})
+        self.assertIn("--local", built)
+        self.assertIn(str(g.parent), built)
+        self.assertIn("--models-dir", built)
+        self.assertIn("--backend", built)
+
+
 if __name__ == "__main__":
     unittest.main()
