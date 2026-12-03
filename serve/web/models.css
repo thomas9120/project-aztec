@@ -19,6 +19,13 @@
 .mdl-dl__bar { grid-column: 1 / -1; height: 6px; border-radius: 3px; background: var(--st-line); overflow: hidden; }
 .mdl-dl__bar > i { display: block; height: 100%; background: var(--st-accent); transition: width .4s; }
 .mdl-dl__txt { grid-column: 1 / -1; font-size: var(--st-fs-xs); color: var(--st-ink-muted); overflow-wrap: anywhere; }
+.mdl-local__row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mdl-local__in { flex: 1 1 260px; min-width: 0; }
+.mdl-local__browse { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.mdl-local__title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mdl-local__path { font-size: var(--st-fs-xs); color: var(--st-ink-soft); overflow-wrap: anywhere; }
+.mdl-local__miss { font-size: var(--st-fs-xs); color: var(--st-warn-text); }
+.mdl-left__acts { display: flex; align-items: center; gap: 6px; flex: none; flex-wrap: wrap; }
 .mdl-add__cmd .icon-btn:hover { background: rgba(255, 255, 255, .08); color: var(--st-code-ink); }
 
 /* a model's card */

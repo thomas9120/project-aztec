@@ -2155,12 +2155,29 @@ def leftovers(root: Path) -> dict:
         except OSError:
             return []
 
+    def _local_hint(e: Path) -> dict | None:
+        try:
+            import local_model as LM
+            res = LM.inspect_path(e, root=Path(__file__).resolve().parents[1], max_depth=1)
+            if res["ok"] and len(res["models"]) == 1:
+                m = res["models"][0]
+                return {"summary": m["summary"], "label": m["label"], "quant": m["display_quant"],
+                        "family": m["family"], "format": m["format"], "path": str(m["path"]),
+                        "complete": bool(m["complete"]), "missing_shards": list(m["missing_shards"])}
+        except Exception:  # noqa: BLE001 - recognition is a convenience, never stops listing leftovers
+            return None
+        return None
+
     def add(e: Path):
         n = _size(e)
         if n >= LEFTOVER_MIN:
-            items.append({"path": str(e), "name": e.name, "bytes": n, "folder": e.is_dir(),
-                          "pack": e.is_dir() and _has_pack(e), "hub": (e / ".cache" / "huggingface").is_dir(),
-                          "modified": e.stat().st_mtime})
+            item = {"path": str(e), "name": e.name, "bytes": n, "folder": e.is_dir(),
+                    "pack": e.is_dir() and _has_pack(e), "hub": (e / ".cache" / "huggingface").is_dir(),
+                    "modified": e.stat().st_mtime}
+            lm = _local_hint(e)
+            if lm is not None:
+                item["local_model"] = lm
+            items.append(item)
 
     for d in dirs:
         for e in entries(d):

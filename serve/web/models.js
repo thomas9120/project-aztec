@@ -17,7 +17,8 @@ import {CtxSlider, Icon, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
 // ({file, tab: overview / engine / storage, from: the button}); plans: each model's files, as deleting it would go
 // (the delete's dry run); want: the sheet to open on the running model once the list is read (Settings' link)
 export const MS = {data: null, err: null, add: false, edit: null, draft: null, tab: 0, preview: null, sheet: null, plans: {},
-                   want: null, check: "", saving: false, restart: null, del: null, gone: null, cat: null, catErr: null, loadBusy: null};
+                   want: null, check: "", saving: false, restart: null, del: null, gone: null, cat: null, catErr: null, loadBusy: null,
+                   localPath: "", localBusy: false, localRes: null, localErr: null, browsing: false};
 
 export async function loadModels() {
   try {
@@ -30,6 +31,7 @@ export async function loadModels() {
       MS.want = null;
       if (m) openSheet(m, tab);
     }
+    if (pulling(MS.data && MS.data.pull)) watchPull();
   } catch (e) {
     MS.err = e.message;
   }
@@ -1018,32 +1020,44 @@ function Sheet() {
     </div></div>`;
 }
 
-// ------------------------------------------------------------------ downloading (GET /api/catalog, POST /api/pull)
-// MS.cat: {models: what the setup can download, pull: the download running (or the last one)}.  The download is the
-// setup's own (curl with resume, the sha256 check, the pack, the config), run by the server: it goes on if the page closes.
+// ------------------------------------------------------------------ downloading & local setup (GET /api/catalog, POST /api/pull, POST /api/models/setup-local)
+// MS.cat: {models: what the setup can download, pull: the job running (or the last one)}.  Both catalog downloads and
+// local-model setups run in the server's single background Puller slot: they continue if the page closes.
 const pulling = (p) => !!p && (p.state === "starting" || p.state === "downloading");
+const currentPull = () => (MS.cat && MS.cat.pull) || (MS.data && MS.data.pull) || null;
+const setPull = (p) => {
+  if (MS.cat) MS.cat.pull = p;
+  if (MS.data) MS.data.pull = p;
+};
 let pullTimer = null;
 
 export async function loadCatalog() {
-  try { MS.cat = await api("api/catalog"); MS.catErr = null; } catch (e) { MS.catErr = e.message; }
+  try { MS.cat = await api("api/catalog"); MS.catErr = null; if (MS.data) MS.data.pull = MS.cat.pull; } catch (e) { MS.catErr = e.message; }
   emit();
   watchPull();
 }
 
 function watchPull() {
-  if (pullTimer || !pulling(MS.cat && MS.cat.pull)) return;
+  const cur = currentPull();
+  if (pullTimer || !pulling(cur)) return;
   pullTimer = setTimeout(async () => {
     pullTimer = null;
     try {
-      const was = MS.cat.pull, out = await api("api/pull/status");
-      MS.cat.pull = out.pull;
+      const was = currentPull(), out = await api("api/pull/status");
+      setPull(out.pull);
       if (was && out.pull && was.state !== out.pull.state && out.pull.state === "success") {
-        toast("success", "Download finished", `${out.pull.model} is on this PC and in the list.`, 8000);
+        const local = out.pull.kind === "local";
+        toast("success", local ? "Local model set up" : "Download finished",
+              `${out.pull.model} is ready and in the list.`, 8000);
         await loadModels();
-        loadCatalog();
+        if (MS.cat) loadCatalog();
+        if (local && MS.localPath) inspectLocal(MS.localPath, true);
         return;
       }
-      if (out.pull && out.pull.state === "error") toast("error", "The download stopped", out.pull.error || "", 10000);
+      if (out.pull && out.pull.state === "error") {
+        toast("error", out.pull.kind === "local" ? "Local setup stopped" : "The download stopped",
+              out.pull.error || "", 10000);
+      }
     } catch (e) { /* the server is busy or restarting: asked again */ }
     emit();
     watchPull();
@@ -1053,7 +1067,7 @@ function watchPull() {
 async function startPull(c) {
   try {
     const out = await api("api/pull", {method: "POST", body: {model: c.id, detach: true}});
-    MS.cat.pull = out.pull;
+    setPull(out.pull);
   } catch (e) {
     toast("error", "The download did not start", e.message, 8000);
   }
@@ -1062,15 +1076,115 @@ async function startPull(c) {
 }
 
 async function cancelPull() {
-  if (!(await confirmDialog("Cancel the download?", "<p>What is downloaded stays; the next download continues from it.</p>", "Cancel the download"))) return;
+  const p = currentPull(), local = p && p.kind === "local";
+  if (!(await confirmDialog(local ? "Cancel the setup?" : "Cancel the download?",
+      local ? "<p>The setup process stops. Your local model files are not touched.</p>"
+            : "<p>What is downloaded stays; the next download continues from it.</p>",
+      local ? "Cancel setup" : "Cancel the download"))) return;
   try { await api("api/pull/cancel", {method: "POST", body: {}}); } catch (e) { toast("error", "Not cancelled", e.message, 6000); }
-  loadCatalog();
+  if (MS.cat) loadCatalog();
+  else loadModels();
+}
+
+async function inspectLocal(path = MS.localPath, quiet = false) {
+  const target = String(path || "").trim();
+  if (!target) { MS.localErr = "Enter a path to a .gguf file or a model folder."; MS.localRes = null; emit(); return; }
+  MS.localBusy = true;
+  if (!quiet) MS.localErr = null;
+  emit();
+  try {
+    const out = await api("api/models/inspect", {method: "POST", body: {path: target}});
+    MS.localRes = out;
+    MS.localErr = out.ok ? null : (out.error || "No supported model found there.");
+  } catch (e) {
+    MS.localRes = null;
+    MS.localErr = e.message;
+  }
+  MS.localBusy = false;
+  emit();
+}
+
+async function browseLocal(kind) {
+  if (MS.browsing) return;
+  MS.browsing = true;
+  MS.localErr = null;
+  emit();
+  try {
+    const out = await api("api/models/browse", {method: "POST", body: {kind}});
+    if (!out.cancelled && out.path) {
+      MS.localPath = out.path;
+      MS.localRes = out.inspect;
+      MS.localErr = out.inspect && !out.inspect.ok ? (out.inspect.error || "No supported model found there.") : null;
+    }
+  } catch (e) {
+    toast("error", "Could not open the picker", e.message, 8000);
+  }
+  MS.browsing = false;
+  emit();
+}
+
+async function startLocalSetup(path) {
+  try {
+    const out = await api("api/models/setup-local", {method: "POST", body: {path}});
+    setPull(out.pull);
+  } catch (e) {
+    toast("error", "Local setup did not start", e.message, 8000);
+  }
+  emit();
+  watchPull();
+}
+
+function LocalModel() {
+  const D = MS.data, p = currentPull(), busy = pulling(p);
+  const mine = p && p.kind === "local" && (busy || p.state === "error");
+  const pct = mine && p.percent != null ? p.percent : null;
+  const onSubmit = (e) => { e.preventDefault(); inspectLocal(MS.localPath); };
+  return html`<section class="card mdl-add mdl-local" aria-label="Use local files">
+    <b>Use local files</b>
+    <span>Set up GGUF or EXL3 files already on this PC without downloading. Maya detects the model family, builds its pack and writes its config.</span>
+    <form class="mdl-local__row" onSubmit=${onSubmit}>
+      <input type="text" class="input mdl-mono mdl-local__in" value=${MS.localPath}
+        placeholder="D:\\Models\\GLM-5.3-Flash or path to a .gguf file" aria-label="Model folder or .gguf file path"
+        disabled=${MS.browsing} onInput=${(e) => { MS.localPath = e.target.value; emit(); }}/>
+      <button type="submit" class="btn btn--secondary btn--sm" disabled=${MS.localBusy || MS.browsing || !MS.localPath.trim()}>
+        <${Icon} name="search" sm/>${MS.localBusy ? "Scanning…" : "Scan"}</button>
+    </form>
+    ${D && D.can_browse ? html`<div class="mdl-local__browse">
+      <button type="button" class="btn btn--ghost btn--sm" disabled=${MS.browsing || busy}
+        onClick=${() => browseLocal("folder")}><${Icon} name="folder" sm/>${MS.browsing ? "Waiting for picker…" : "Browse folder…"}</button>
+      <button type="button" class="btn btn--ghost btn--sm" disabled=${MS.browsing || busy}
+        onClick=${() => browseLocal("file")}><${Icon} name="disk" sm/>Browse .gguf…</button>
+    </div>` : null}
+    ${MS.localErr ? html`<div class="mdl-warn mdl-warn--err" role="alert">${MS.localErr}</div>` : null}
+    ${MS.localRes && MS.localRes.ok ? MS.localRes.models.map((m) => html`<div class="mdl-dl" key=${m.path}>
+      <span class="mdl-dl__name">
+        <span class="mdl-local__title"><b>${m.label}</b><span class="mdl-badge">${m.display_quant}</span>
+          ${m.has_mmproj ? html`<span class="mdl-badge">Vision</span>` : null}
+          ${m.config ? html`<span class="pill pill--accent">Installed</span>` : null}</span>
+        <span>${[m.format.toUpperCase(),
+          m.shards_total > 1 ? `${m.shards_have}/${m.shards_total} shards` : "1 file",
+          m.size_gb >= 0.05 ? `${fmt(m.size_gb, 1)} GB` : null,
+          m.config ? m.config : null].filter(Boolean).join(" · ")}</span>
+        <code class="mdl-local__path">${m.path}</code>
+        ${!m.complete ? html`<span class="mdl-local__miss">Missing ${m.missing_shards.length} shard(s): ${m.missing_shards.slice(0, 3).join(", ")}</span>` : null}
+      </span>
+      <button type="button" class="btn btn--secondary btn--sm" disabled=${busy || !m.complete}
+        onClick=${() => startLocalSetup(m.path)}><${Icon} name="plus" sm/>${m.config ? "Re-set up" : "Set up"}</button>
+    </div>`) : null}
+    ${mine ? html`<div class="mdl-dl">
+      <span class="mdl-dl__name"><b>${p.model}</b><span>${p.path || "Setting up local model"}</span></span>
+      ${busy ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${cancelPull}>Cancel</button>` : null}
+      <div class="mdl-dl__bar" role=${busy ? "progressbar" : "alert"} aria-valuemin="0" aria-valuemax="100"
+        aria-valuenow=${pct == null ? undefined : pct} aria-label=${`Setting up ${p.model}`}><i style=${`width:${pct == null ? 8 : pct}%`}></i></div>
+      <span class="mdl-dl__txt">${p.state === "error" ? `It stopped: ${p.error}` : p.message || "The setup is starting…"}</span>
+    </div>` : null}
+  </section>`;
 }
 
 function Download() {
-  const C = MS.cat, p = C && C.pull, busy = pulling(p);
+  const C = MS.cat, p = currentPull(), busy = pulling(p);
   const row = (c) => {
-    const mine = p && p.model === c.id && (busy || p.state === "error");
+    const mine = p && p.kind !== "local" && p.model === c.id && (busy || p.state === "error");
     const pct = mine && p.percent != null ? p.percent : null;
     return html`<div class="mdl-dl" key=${c.id}>
       <span class="mdl-dl__name"><b>${c.name}</b><span>${[c.group === "other" && c.by ? `by ${c.by}` : "",
@@ -1115,16 +1229,24 @@ async function deleteLeftover(x) {
 
 function Leftovers({L}) {
   if (!L || !L.items || !L.items.length) return null;
+  const busy = pulling(currentPull());
+  const anyModel = L.items.some((x) => x.local_model && x.local_model.complete);
   return html`<section class="card mdl-left" id="mdl-left" tabIndex="-1" aria-labelledby="mdl-left-title">
     <div class="mdl-left__head"><b id="mdl-left-title">Files no model uses</b><b class="mdl-del__size">${bytes(L.bytes)}</b></div>
-    <span class="mdl-left__sub">In ${and(L.folders)}, and no model on this list runs from them: a model deleted by hand, or set up
-      again somewhere else. Maya may not have downloaded all of them, so look before you delete.</span>
+    <span class="mdl-left__sub">In ${and(L.folders)}, and no model on this list runs from them${anyModel
+      ? ": click Set up on a recognized model to add it to Maya, or delete files you no longer want."
+      : ": a model deleted by hand, or set up again somewhere else. Maya may not have downloaded all of them, so look before you delete."}</span>
     <ul class="mdl-left__list">${L.items.map((x) => html`<li key=${x.path}>
       <span class="mdl-left__text"><span class="mdl-left__name"><${Icon} name=${x.folder ? "folder" : "disk"} sm/><b>${x.name}</b>
+        ${x.local_model ? html`<span class="mdl-badge">${x.local_model.label} · ${x.local_model.quant}</span>` : null}
         ${x.pack ? html`<span class="mdl-badge">Maya pack</span>` : null}${x.hub ? html`<span class="mdl-badge">Hugging Face</span>` : null}</span>
         <code>${x.path}</code><span>${bytes(x.bytes)} · changed ${relTime(x.modified * 1000)}</span></span>
-      <button type="button" class="btn btn--ghost btn--sm" aria-label=${`Delete ${x.name}`} disabled=${!!MS.restart}
-        onClick=${() => deleteLeftover(x)}><${Icon} name="trash" sm/>Delete</button></li>`)}</ul>
+      <span class="mdl-left__acts">
+        ${x.local_model && x.local_model.complete ? html`<button type="button" class="btn btn--secondary btn--sm"
+          disabled=${busy || !!MS.restart} onClick=${() => startLocalSetup(x.local_model.path)}><${Icon} name="plus" sm/>Set up</button>` : null}
+        <button type="button" class="btn btn--ghost btn--sm" aria-label=${`Delete ${x.name}`} disabled=${!!MS.restart}
+          onClick=${() => deleteLeftover(x)}><${Icon} name="trash" sm/>Delete</button>
+      </span></li>`)}</ul>
   </section>`;
 }
 
@@ -1178,7 +1300,7 @@ export function ModelsPage() {
     window.addEventListener("maya:context", again);
     return () => window.removeEventListener("maya:context", again);
   }, []);
-  const phone = isPhone(), D = MS.data, r = MS.restart;
+  const phone = isPhone(), D = MS.data, r = MS.restart, p = currentPull();
   const cmds = [["Linux and macOS", "./maya.sh --setup"], ["Windows", "START-MAYA.bat --setup"]];
   return html`<main class="mon mdl">
     ${phone ? html`<header class="chat-head chat-head--float">
@@ -1194,7 +1316,8 @@ export function ModelsPage() {
         <div class="mon__acts"><button type="button" class=${`btn btn--secondary btn--sm${MS.add ? " is-on" : ""}`} aria-expanded=${String(MS.add)}
           onClick=${() => { MS.add = !MS.add; emit(); if (MS.add) loadCatalog(); }}><${Icon} name="plus" sm/>Add a model</button></div>
       </div>
-      ${MS.add || pulling(D && D.pull) ? html`<${Download}/>` : null}
+      ${MS.add || (p && p.kind === "local" && (pulling(p) || p.state === "error")) ? html`<${LocalModel}/>` : null}
+      ${MS.add || (p && p.kind !== "local" && pulling(p)) ? html`<${Download}/>` : null}
       ${MS.add ? html`<section class="card mdl-add" aria-label="Run the setup yourself">
         <b>Or run the setup yourself</b>
         <span>It asks which model and quant, shows the download's size first, then builds the model's pack and writes its config, which appears here.</span>

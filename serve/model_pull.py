@@ -22,6 +22,7 @@ from serve import glm_dsa_product as G53  # noqa: E402  GLM-5.3 (744B, glm-dsa)
 
 # the setup's progress line: "12.3 / 96.5 GB (13%) · 40 MB/s · 4 files at once"
 PROGRESS = re.compile(r"([\d.]+) / ([\d.]+) GB(?: \((\d+)%\))?(?: · ([\d.]+) MB/s)?")
+STEP_RE = re.compile(r"=== Step (\d+): (.*) ===")
 
 
 # The other files the setup offers, each asked for by its own flag (maya.py: --ds4-quant, --mm3-quant, a GLM download
@@ -293,14 +294,30 @@ def setup_command(model_id: str, cfg: dict | None) -> list:
     return cmd
 
 
-class Pull:
-    """One download: its child process, the last progress and the last lines of the setup's output."""
+def local_setup_command(local_path: str | Path, cfg: dict | None) -> list:
+    """The setup run that configures a user-supplied local model folder or .gguf file the way this install was set up."""
+    inst = (cfg or {}).get("installer") or {}
+    cmd = [sys.executable, str(ROOT / "maya.py"), "--setup", "--local", str(local_path), "--yes", "--plain",
+           "--no-start"]
+    if inst.get("models_dir"):
+        cmd += ["--models-dir", str(inst["models_dir"])]
+    if (cfg or {}).get("backend") in ("hip", "metal", "intel"):
+        cmd += ["--backend", cfg["backend"]]
+    return cmd
 
-    def __init__(self, model_id: str, command: list, cwd: Path = ROOT):
+
+class Pull:
+    """One download or local-model setup: its child process, the last progress and the last lines of the setup's output."""
+
+    def __init__(self, model_id: str, command: list, cwd: Path = ROOT, kind: str = "pull",
+                 local_path: str | None = None):
         self.id = model_id
+        self.kind = kind                               # "pull" (catalog download) or "local" (user-supplied files)
+        self.local_path = local_path
         self.started = time.time()
         self.state = "starting"                        # starting, downloading, success, error, cancelled
         self.completed = self.total = 0
+        self.step_no = 0
         self.speed = None
         self.error = None
         self.log: list = []
@@ -314,12 +331,15 @@ class Pull:
         if not text:
             return
         m = PROGRESS.search(text)
+        sm = STEP_RE.search(text) if not m else None
         with self._lock:
             if m:
                 self.state = "downloading"
                 self.completed, self.total = int(float(m.group(1)) * 1e9), int(float(m.group(2)) * 1e9)
                 self.speed = float(m.group(4)) * 1e6 if m.group(4) else None
             else:
+                if sm:
+                    self.step_no = max(self.step_no, min(8, int(sm.group(1))))
                 self.log = (self.log + [text])[-40:]
 
     def _read(self):
@@ -353,10 +373,18 @@ class Pull:
 
     def snapshot(self) -> dict:
         with self._lock:
-            pct = int(100 * self.completed / self.total) if self.total else None
-            return {"model": self.id, "state": self.state, "completed": self.completed, "total": self.total,
-                    "percent": pct, "bytes_per_s": self.speed, "error": self.error, "started": self.started,
-                    "message": self.log[-1] if self.log else "", "log": list(self.log[-12:])}
+            if self.total:
+                pct = int(100 * self.completed / self.total)
+            elif self.kind == "local" and self.step_no:
+                pct = min(95, int(100 * self.step_no / 8))
+            else:
+                pct = None
+            out = {"model": self.id, "kind": self.kind, "state": self.state, "completed": self.completed,
+                   "total": self.total, "percent": pct, "bytes_per_s": self.speed, "error": self.error,
+                   "started": self.started, "message": self.log[-1] if self.log else "", "log": list(self.log[-12:])}
+            if self.local_path is not None:
+                out["path"] = self.local_path
+            return out
 
     def active(self) -> bool:
         return self.state in ("starting", "downloading")
@@ -381,6 +409,16 @@ class Puller:
             if self.current is not None and self.current.active():
                 raise ValueError(f"{self.current.id} is downloading; wait for it or cancel it")
             self.current = Pull(ident, (self.command or setup_command)(ident, cfg))
+            return self.current
+
+    def start_local(self, local_path: str | Path, label: str, cfg: dict | None, command=None) -> Pull:
+        """Run maya.py --setup --local <local_path> in the same single background slot."""
+        with self._lock:
+            if self.current is not None and self.current.active():
+                what = "is being set up" if self.current.kind == "local" else "is downloading"
+                raise ValueError(f"{self.current.id} {what}; wait for it or cancel it")
+            argv = (command or local_setup_command)(local_path, cfg)
+            self.current = Pull(label, argv, kind="local", local_path=str(local_path))
             return self.current
 
     def snapshot(self) -> dict | None:
