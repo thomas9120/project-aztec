@@ -16,8 +16,9 @@ G53_MODELS); every name used before still works.
     ./maya.sh --check         only check this PC
     ./maya.sh --backend hip --gpu 0 --check    check an RX 7900 XT / XTX with system ROCm 7
 
-On Windows START-MAYA.bat takes the same options.  Both make the private Python environment (.venv) and run this
-file.  Its helpers (setup.py) do the PC checks, pip, llama.cpp's source and resumable downloads.
+On Windows START-MAYA.bat takes the same options.  After setup, opening it without options lets you start an
+installed model or set up another.  Both launchers make the private Python environment (.venv) and run this file.
+Its helpers (setup.py) do the PC checks, pip, llama.cpp's source and resumable downloads.
 
 In a terminal the setup runs on a screen of its own (tools/setup_tui.py): the steps, what runs now with a progress
 bar, and the questions as menus - then Maya runs on the same screen, and every later start too: its dashboard (the
@@ -1615,7 +1616,7 @@ def intel_model_dir(a) -> Path | None:
     return Path(a.model_dir).expanduser().resolve()
 
 
-def choose_intel_model(a, prev: dict) -> str:
+def choose_intel_model(a, prev: dict) -> str | None:
     """The Intel backend's model question: Inkling 2 Mini first (the default, and --yes's answer, as before), then
     GLM-5.3-Flash Maya-XS (experimental there; the default where it was set up before)."""
     rows = [(IK2_SHOWN, None, "On a discrete Arc card: text only, one conversation at a time."),
@@ -1623,9 +1624,11 @@ def choose_intel_model(a, prev: dict) -> str:
              f"{MODELS[INTEL_GLM_QUANT]['download_gb']:.0f} GB of files. What does not fit in the card's VRAM and "
              "this PC's RAM is read from the drive, so it starts on any PC with the disk space - slower with less "
              "RAM. Text only, one conversation at a time, no drafting yet.")]
+    if getattr(a, "return_to_models", False):
+        rows.append(("Back to model chooser", None, None))
     was_glm = intel_glm_cfg(prev)
     pick = choose("Model?", ["Which model to set up on this Intel Arc card:"], rows, 1 if was_glm else 0, a.yes)
-    return INTEL_GLM_QUANT if pick == 1 else IK2
+    return (IK2, INTEL_GLM_QUANT, None)[pick]
 
 
 INTEL_GLM_WSL_KEEP_GB = 8      # (RAM left to Windows in the WSL2 memory line's suggestion)
@@ -2921,7 +2924,7 @@ def prompt_local_model(a, prev: dict, expected_family: str | None = None,
         return info
 
 
-def choose_family(a, prev: dict) -> str:
+def choose_family(a, prev: dict) -> str | None:
     """"glm" or "deepseek": what the options say (--model, --gguf-dir, --draft, --local / positional path), else asked -
     the model set up before is the default."""
     local_raw = getattr(a, "local", None) or getattr(a, "local_path", None)
@@ -3043,6 +3046,9 @@ def choose_family(a, prev: dict) -> str:
                        + ("browse with Windows Explorer or paste a path)." if WIN else "browse or paste a path)."))
         rows.append(("Use a local model (files you already have)", local_note, local_about))
         keys = keys + ("local",)
+    if getattr(a, "return_to_models", False):
+        rows.append(("Back to model chooser", None, None))
+        keys += (None,)
     while True:
         pick = keys[choose("Model?", ["Which model to set up:"], rows,
                            keys.index("glm53" if was53 else default), a.yes)]
@@ -8003,6 +8009,30 @@ def keep_drafting(cfg_path: Path, on: bool) -> None:
     say(f"       ({ME} --speed-calibration measures which is faster on this PC any time)")
 
 
+def start_model_path(cfg: dict) -> Path | None:
+    family = config_family(cfg)
+    # Metal, Inkling and Ling read GGUF files directly. The other engines use a pack.
+    flag = {"glm": "--gguf" if cfg.get("backend") == "metal" else "--glm-pack",
+            "ik2": "--model", "ling": "--gguf"}.get(family, "--pack")
+    args = cfg.get("args") or []
+    return Path(args[args.index(flag) + 1]) if flag in args[:-1] else None
+
+
+def missing_start_file(cfg: dict, model: Path | None) -> str | None:
+    exe, tok = cfg.get("exe"), cfg.get("tokenizer")
+    gguf = cfg.get("backend") == "metal" or config_family(cfg) in ("ik2", "ling")
+    for path, name in ((Path(exe) if exe else None, "the engine"),
+                       (model, "the model's GGUF file" if gguf else "the pack"),
+                       (Path(tok) / "vocab.json" if tok else None, "the tokenizer")):
+        if path is None or not path.exists():
+            return f"{name} is missing" + (f" ({path})" if path is not None else "")
+    if cfg.get("backend") == "metal":
+        for shard in shard_set(model):
+            if not shard.exists():
+                return f"the model's file {shard.name} is missing ({shard.parent})"
+    return None
+
+
 def server_command(cfg_path: Path, a) -> tuple:
     """The dashboard's server for an installed config: (its command, its environment, what the setup's screen shows of
     it).  The engine is compiled again first when its source changed (an update)."""
@@ -8023,19 +8053,12 @@ def server_command(cfg_path: Path, a) -> tuple:
         set_arg(cfg.setdefault("args", []), "--parallel", a.parallel)
         cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     select_build_backend(cfg.get("backend", "cuda"))
-    args = cfg.get("args") or []
     ds4 = config_family(cfg) == "deepseek"
     metal = cfg.get("backend") == "metal"
     ik2 = config_family(cfg) == "ik2"                  # (maya-ik2 reads its GGUF itself: --model, no pack)
-    ling = config_family(cfg) == "ling"                # (maya-ling too: --gguf, the file or its first shard)
-    flag = (("--gguf" if metal else "--glm-pack") if config_family(cfg) == "glm" else "--model" if ik2 else
-            "--gguf" if ling else "--pack")            # (maya-ds4 and maya-mm3: --pack)
-    pack = Path(args[args.index(flag) + 1]) if flag in args[:-1] else None       # (Metal: the first GGUF file)
-    for p, what in ((Path(cfg.get("exe", "")), "the engine"),
-                    (pack, "the model's GGUF file" if metal or ik2 or ling else "the pack"),
-                    (Path(cfg.get("tokenizer", "")) / "vocab.json", "the tokenizer")):
-        if p is None or not p.exists():
-            fail(f"{cfg_path.name}: {what} is missing ({p})", f"run {ME} --setup to repair it")
+    pack = start_model_path(cfg)
+    if why := missing_start_file(cfg, pack):
+        fail(f"{cfg_path.name}: {why}", f"run {ME} --setup to repair it")
     # a model file changed after its pack was built (pack_stale, #155): the pack's places in it are wrong
     if (ds4 or config_family(cfg) == "hy4") and pack is not None and (pack / PACK_SOURCES).exists():
         rec = {r.get("name") for r in read_json(pack / PACK_SOURCES).get("files") or []}
@@ -8046,10 +8069,6 @@ def server_command(cfg_path: Path, a) -> tuple:
         if why is not None:
             fail(f"{cfg_path.name}: {why}, so its index of where the tensors sit is wrong",
                  f"run {ME} --setup --repack to build it again (a minute)")
-    if metal:                                          # (no pack: the engine reads every shard of the model itself)
-        for s in shard_set(pack):
-            if not s.exists():
-                fail(f"{cfg_path.name}: the model's file {s.name} is missing ({s.parent})", f"run {ME} --setup to repair it")
     src = None if metal or ik2 else pack_source(pack)
     if src is not None and src != EXL3_GGUF and all(s.exists() for s in shard_set(pack.parent / src)):
         why = pack_stale(pack, shard_set(pack.parent / src))
@@ -8992,7 +9011,11 @@ def _set_up(a, prev: dict) -> Path | None:
     intel = getattr(a, "backend", None) == "intel"
     if intel and not a.model and not (a.model_dir or a.gguf_dir or a.draft):
         a.model = choose_intel_model(a, prev)          # (Inkling 2 Mini, or GLM-5.3-Flash Maya-XS as an experiment)
+        if a.model is None:
+            return None
     family = choose_family(a, prev)
+    if family is None:
+        return None
     if intel and (family != "ik2" or ik2_small(a)) and not intel_glm_asked(a, family):
         fail(INTEL_MODELS_ONLY, "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
     if intel and family == "glm":                      # (said before anything is checked or built)
@@ -14035,6 +14058,76 @@ def set_up_and_serve(a, prev: dict) -> tuple | None:
     return cfg_path, serve_on_screen(cfg_path, a)
 
 
+def setup_and_start(a, prev: dict, version: str) -> int | None:
+    """Run setup and start Maya. Return None if setup was skipped or the download was declined."""
+    rc = None
+    if setup_screen(a):
+        import setup_tui
+        cfg_path, rc = setup_tui.run(lambda: set_up_and_serve(a, prev), version, ROOT / "maya-setup.log",
+                                     ME) or (None, None)
+    else:
+        cfg_path = set_up(a, prev)
+    if cfg_path is None:
+        return None
+    if rc is not None:
+        return after_server(rc, a)
+    if a.no_start:
+        say()
+        script = f"run-{cfg_path.stem}.bat" if WIN else f"./run-{cfg_path.stem}.sh"
+        say(f"All set. Start it with {ME} (or {script}).")
+        return 0
+    return start(cfg_path, a)
+
+
+def startup_model_choice(have: list[Path]) -> int:
+    rows, missing = [], []
+    for path in have:
+        cfg = read_json(path)
+        if not isinstance(cfg, dict):
+            cfg = {}
+        fix_config_names(cfg)                          # an earlier release may already have renamed the binary
+        why = missing_start_file(cfg, start_model_path(cfg))
+        label = Q.config_label(cfg) or cfg.get("model_name") or path.stem.removeprefix("maya-")
+        backend = (cfg.get("backend") or "cuda").upper()
+        rows.append((label, f"{backend} · Unavailable" if why else backend,
+                     f"{path.name} cannot start because {why}." if why else path.name))
+        missing.append(why)
+    rows += [("Set up another model", None, "Download a model or use local files."), ("Exit", None, None)]
+    default = next((i for i, why in enumerate(missing) if why is None), len(have))
+    intro = []
+    while True:
+        pick = choose("Start Maya", intro, rows, default, False)
+        if pick >= len(have) or missing[pick] is None:
+            return pick
+        intro = [f"{rows[pick][0]} cannot start because {missing[pick]}."]
+
+
+def interactive_startup(a, have: list[Path], version: str) -> int:
+    use_tui = setup_screen(a)
+    while True:
+        if use_tui:
+            import setup_tui
+            pick = setup_tui.run(lambda: startup_model_choice(have), version, None, ME, steps=False)
+        else:
+            pick = startup_model_choice(have)
+        if pick < len(have):
+            a.config = have[pick]
+            a.backend = read_json(a.config).get("backend") or "cuda"
+            return start(a.config, a)
+        if pick > len(have):
+            return 0
+        prev = read_json(have[0]) if have else {}
+        if not isinstance(prev, dict):
+            prev = {}
+        setup_args = argparse.Namespace(**vars(a))   # the wizard changes its arguments as it goes
+        setup_args.backend = (prev.get("backend") or "cuda") if prev else first_run_backend()
+        setup_args.return_to_models = True
+        rc = setup_and_start(setup_args, prev, version)
+        if rc is not None:
+            return rc
+        have = configs()
+
+
 # ------------------------------------------------------------------------------------------------ main
 def maya_version() -> str:
     return (HERE / "VERSION").read_text(encoding="utf-8").strip() if (HERE / "VERSION").exists() else "?"
@@ -14330,6 +14423,8 @@ def main() -> int:
         return bench(have[0], version, a.compare, max(1, a.bench_rounds), max(0.0, a.bench_wait), **more)
 
     have = configs() if a.config is None else [a.config.resolve()]   # (--config: that one, no question)
+    if WIN and have and sys.argv[1:] in ([], ["--plain"]) and not unattended_start(a) and sys.stdout.isatty():
+        return interactive_startup(a, have, version)
     if a.backend:
         have = [p for p in have if read_json(p).get("backend", "cuda") == a.backend]
     elif have:
@@ -14351,7 +14446,7 @@ def main() -> int:
                 setting_up = False
     if have and not setting_up and (a.calibrate or a.speed_calibration or not a.no_start):
         pick = have[0]
-        if len(have) > 1:
+        if len(have) > 1 and not unattended_start(a) and sys.stdout.isatty():
             say()
             for i, c in enumerate(have, 1):
                 say(f"  {i}) {c.name}")
@@ -14459,23 +14554,7 @@ def main() -> int:
         else:
             say(f"This PC can run Maya. Run {ME} without --check to set it up.")
         return 0
-    rc = None                                          # the server's exit code, when it ran on the setup's screen
-    if setup_screen(a):
-        import setup_tui
-        cfg_path, rc = setup_tui.run(lambda: set_up_and_serve(a, prev), version, ROOT / "maya-setup.log",
-                                     ME) or (None, None)
-    else:
-        cfg_path = set_up(a, prev)
-    if cfg_path is None:                               # the model was not downloaded (what to do next is above)
-        return 0
-    if rc is not None:
-        return after_server(rc, a)
-    if a.no_start:
-        say()
-        say(f"All set. Start it with {ME} (or " + (f"run-{cfg_path.stem}.bat" if WIN else f"./run-{cfg_path.stem}.sh")
-            + ").")
-        return 0
-    return start(cfg_path, a)
+    return setup_and_start(a, prev, version) or 0
 
 
 if __name__ == "__main__":

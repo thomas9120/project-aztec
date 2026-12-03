@@ -2,6 +2,8 @@
 24 GB recommendation, the EXL3 model on NVIDIA only) and that every download names a hash per file.  No GPU, no
 network."""
 from pathlib import Path
+from contextlib import ExitStack
+import json
 import os
 import shlex
 import sys
@@ -323,6 +325,119 @@ class RunScript(unittest.TestCase):
                 self.assertEqual(maya.main(), 0)
         self.assertEqual(start.call_args.args[0], mine.resolve())
         self.assertEqual(start.call_args.args[1].port, 8091)
+
+
+class WindowsStartupChooser(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.configs = stack.enter_context(patch.object(maya, "configs", return_value=[]))
+        self.start = stack.enter_context(patch.object(maya, "start", return_value=0))
+        self.setup = stack.enter_context(patch.object(maya, "set_up"))
+        self.choose = stack.enter_context(patch.object(maya, "choose"))
+        stack.enter_context(patch.object(maya, "WIN", True))
+        stack.enter_context(patch.object(maya, "stop_signals"))
+        stack.enter_context(patch.object(maya, "setup_screen", return_value=False))
+        stack.enter_context(patch.object(maya, "first_run_backend", return_value="cuda"))
+        stack.enter_context(patch.object(maya, "say"))
+        stack.enter_context(patch.object(maya.sys.stdout, "isatty", return_value=True))
+        stack.enter_context(patch.dict(os.environ, INVOCATION_ID="", NOTIFY_SOCKET=""))
+        for name in ("engine.exe", "tokenizer/vocab.json"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+
+    def model(self, name, backend="cuda", missing=False):
+        pack = self.root / f"{name}-pack"
+        if not missing:
+            pack.mkdir()
+        cfg = self.root / f"maya-{name}.json"
+        cfg.write_text(json.dumps({"model_name": name, "backend": backend, "exe": str(self.root / "engine.exe"),
+                                   "tokenizer": str(self.root / "tokenizer"), "args": ["--glm-pack", str(pack)],
+                                   "installer": {"quant": "Maya-L"}}), encoding="utf-8")
+        self.configs.return_value.append(cfg)
+        return cfg
+
+    def launch(self, *flags, terminal=True):
+        with patch.object(maya.sys, "argv", ["maya.py", *flags]), \
+                patch.object(maya.sys, "stdin", SimpleNamespace(isatty=lambda: terminal)):
+            self.assertEqual(maya.main(), 0)
+
+    def test_one_model_is_highlighted_and_setup_is_available(self):
+        cfg = self.model("first")
+        self.choose.side_effect = lambda question, intro, rows, default, yes: default
+        self.launch()
+        rows = self.choose.call_args.args[2]
+        self.assertEqual([r[0] for r in rows], ["GLM-5.3-Flash · Maya-L", "Set up another model", "Exit"])
+        self.assertEqual(self.start.call_args.args[0], cfg)
+        self.setup.assert_not_called()
+
+    def test_an_unavailable_model_keeps_the_chooser_open(self):
+        self.model("missing", missing=True)
+        pick = self.model("second", backend="hip")
+        self.choose.side_effect = [0, 1]
+        self.launch("--plain")
+        _, intro, rows, default, _ = self.choose.call_args.args
+        self.assertIn("the pack is missing", intro[0])
+        self.assertEqual(rows[1][1], "HIP")
+        self.assertEqual(default, 1)
+        self.assertEqual(self.start.call_args.args[0], pick)
+        self.assertEqual(self.start.call_args.args[1].backend, "hip")
+
+    def test_declining_setup_returns_to_the_chooser(self):
+        cfg = self.model("first", backend="hip")
+        self.choose.side_effect = [1, 0]
+        self.setup.return_value = None
+        self.launch()
+        args, prev = self.setup.call_args.args
+        self.assertEqual(args.backend, "hip")
+        self.assertTrue(args.return_to_models)
+        self.assertEqual(prev, maya.read_json(cfg))
+        self.start.assert_called_once()
+        self.assertEqual(self.start.call_args.args[0], cfg)
+
+    def test_back_in_the_setup_wizard_returns_before_checking_hardware(self):
+        cfg = self.model("first")
+        actions = iter([1, 0])
+
+        def pick(question, intro, rows, default, yes):
+            if question == "Model?":
+                self.assertEqual(rows[-1][0], "Back to model chooser")
+                return len(rows) - 1
+            return next(actions)
+
+        self.choose.side_effect = pick
+        self.setup.side_effect = maya._set_up
+        with patch.object(maya.S, "gpus", return_value=[]), patch.object(maya, "mem_gb", return_value=(0, 0)), \
+                patch.object(maya.LM, "discover_local_models", return_value=[]), \
+                patch.object(maya, "check_pc", side_effect=AssertionError("setup already went back")):
+            self.launch()
+        self.assertEqual(self.start.call_args.args[0], cfg)
+
+    def test_setup_starts_the_new_model(self):
+        self.model("first")
+        self.choose.return_value = 1
+        self.setup.return_value = new = self.root / "maya-new.json"
+        self.launch()
+        self.start.assert_called_once()
+        self.assertEqual(self.start.call_args.args[0], new)
+
+    def test_first_run_starts_with_setup(self):
+        self.setup.return_value = None
+        self.launch()
+        self.setup.assert_called_once()
+        self.choose.assert_not_called()
+        self.start.assert_not_called()
+
+    def test_yes_and_noninteractive_launch_use_the_default_config(self):
+        first = self.model("first")
+        self.model("second")
+        with patch.object(maya, "ask", side_effect=AssertionError("an unattended start cannot prompt")):
+            self.launch("--yes")
+            self.launch(terminal=False)
+        self.choose.assert_not_called()
+        self.assertEqual([c.args[0] for c in self.start.call_args_list], [first, first])
 
 
 class LabelledNames(unittest.TestCase):

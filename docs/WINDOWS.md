@@ -40,12 +40,15 @@ and measured on Linux; on Windows 11 a user runs Maya-L on an RTX 4090, built wi
    ```
 
    Choose the model and context when asked. The launcher creates its own `.venv`; setup installs its Python
-   packages, CMake and Ninja there, builds the engine, and asks before downloading the model. Later, run
-   `.\START-MAYA.bat` (or double-click it) to start the installed model, then open `http://127.0.0.1:8080`.
+   packages, CMake and Ninja there, builds the engine, and asks before downloading the model. Later, double-click
+   `START-MAYA.bat` to open the model chooser. Press Enter to start the highlighted model, pick another installed
+   model, or choose **Set up another model**. In setup, **Back to model chooser** returns to the list of installed
+   models. The dashboard is at `http://127.0.0.1:8080` by default.
+   From PowerShell, `.\START-MAYA.bat --yes` starts the default model directly.
    All `./maya.sh` options also work here; PowerShell needs the leading `.\`. Add `--plain` for plain-text setup.
 4. **Already have local model files (GGUF or EXL3)?** You do not need to pass `--gguf-dir` or `--model-dir` by hand:
    - **Drag and drop** a `.gguf` file or a model folder directly onto `START-MAYA.bat` (or run `.\START-MAYA.bat "D:\path\to\model"`): Maya auto-detects the model family and format, sets it up on the first drop, and launches it directly on later drops.
-   - Or double-click `START-MAYA.bat` (or run `.\START-MAYA.bat --setup`) and pick **Use a local model (files you already have)** to select a model already in `Maya-data\models`, browse with the native Windows Explorer folder/file picker, or paste a path.
+   - Or pick **Use a local model (files you already have)** in setup to select a model already in `Maya-data\models`, browse with the native Windows Explorer folder/file picker, or paste a path. From the model chooser, **Set up another model** opens setup.
 
 - **Check the page-file size, even with "System managed" enabled.** Windows' GPU allocations and Maya's pinned
   RAM tier consume commit capacity (RAM + page file). A small page file can keep the RAM tier below the free RAM
