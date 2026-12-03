@@ -9,9 +9,10 @@ with the model's MTP block or the DFlash2 drafter (`--draft dflash2`) when that 
 DeepSeek-V4.1-Flash and Qwen-3.8-Flash-Next are NVIDIA / AMD only for now. MiniMax-M3.1-Flash has its own
 Metal engine (below): newer and rougher than GLM's, text only, and not wired into the setup yet.
 
-**Status: experimental.** Mac support is a community contribution. Every change is built and unit-tested on GitHub's
-Apple Silicon runners (the `macos` workflow: the engine, its sampler and the small synthetic-model tests), but the
-Maya team has no Mac and has not run it with the real model. If you try it on a Mac, please tell us how it went in a
+**Status: experimental.** Mac support is a community contribution, and this fork runs no macOS CI (the `macos`
+workflow is not here): the engine, its sampler and the small synthetic-model tests are built and run by hand on an
+Apple Silicon Mac. The Maya team has no Mac and has not run it with the real model. If you try it on a Mac, please
+tell us how it went in a
 [GitHub issue](https://github.com/mw00/project-maya/issues): the chip and its unified memory, the model, the speed
 `./maya.sh --bench` prints, and anything that went wrong (`./maya.sh --report` collects the details).
 

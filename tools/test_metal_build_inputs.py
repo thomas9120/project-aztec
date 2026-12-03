@@ -1,12 +1,14 @@
-"""Guard: GitHub's macOS CI builds maya-metal only, and that build never reaches glm-dsa (GLM-5.3) code.
+"""Guard: the Metal build builds maya-metal only, and that build never reaches glm-dsa (GLM-5.3) code.
 
-.github/workflows/macos.yml configures this tree with -DMAYA_ENABLE_METAL=ON and builds maya-metal and its tests:
-CMakeLists.txt runs cmake/metal_backend.cmake and returns, so that build compiles src/metal, the headers it includes and
-ggml from the pinned llama.cpp.  glm-dsa is built and tested on the CUDA and AMD builds only (cmake/glm_dsa.cmake,
-included at the very end of CMakeLists.txt), never on a Mac, so the Metal build must not compile any of it: a slip
-would first show as a red macOS CI, which no Linux or Windows build catches.  No Mac or compiler needed here:
+-DMAYA_ENABLE_METAL=ON configures this tree to build maya-metal and its tests, by hand on an Apple Silicon Mac (the
+macOS CI workflow that did it on GitHub's runners is gone from this repo).  CMakeLists.txt runs
+cmake/metal_backend.cmake and returns, so that build compiles src/metal, the headers it includes and ggml from the
+pinned llama.cpp.  glm-dsa is built and tested on the CUDA and AMD builds only (cmake/glm_dsa.cmake, included at the
+very end of CMakeLists.txt), never on a Mac, so the Metal build must not compile any of it: a slip would show only in
+that build, which no Linux or Windows build catches.  No Mac or compiler needed here:
 
-  1. The macOS workflow configures the Metal build only (-DMAYA_ENABLE_METAL=ON): the premise of the checks below.
+  1. The macOS workflow, while there was one, configured the Metal build only (-DMAYA_ENABLE_METAL=ON): the premise of
+     the checks below.  Without that file the check is skipped; the others hold for any Metal build.
   2. CMakeLists.txt: include(cmake/metal_backend.cmake) and the return() right after it come before every line that
      names glm-dsa code (include(cmake/glm_dsa.cmake) among them), so a Metal configure never reaches one.
   3. cmake/metal_backend.cmake (comments aside) names no glm-dsa file or symbol.
@@ -205,6 +207,7 @@ GOOD_CMAKELISTS = ("project(x)\nif(MAYA_ENABLE_METAL)\n  include(cmake/metal_bac
 
 
 class MetalBuildNeverReachesGlmDsa(unittest.TestCase):
+    @unittest.skipUnless((ROOT / WORKFLOW).exists(), "no macOS CI workflow in this repo")
     def test_the_workflow_builds_metal_only(self):
         wf = read(ROOT / WORKFLOW)
         configures = re.findall(r"\bcmake\s+-S\b", wf)

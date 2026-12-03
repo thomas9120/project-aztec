@@ -176,7 +176,7 @@ def classify(path: str, built: dict) -> tuple:
         engines += [e for e, (dirs, _) in ENGINES.items() if p.startswith(tuple(d + "/" for d in dirs))
                     and e not in engines]
         if p.startswith("src/metal/"):
-            return [], "none", []                 # (the Mac engines: macos.yml builds and tests them)
+            return [], "none", []                 # (the Mac engines: no Mac of ours builds or tests them)
         if not engines:                           # (not built into an engine as far as the scan sees: by its name)
             ms = named_models(p)
             engines = [e for e, (_, models) in ENGINES.items() if set(models) & set(ms)] or list(ENGINES)
@@ -211,7 +211,7 @@ def plan(paths, built: dict) -> dict:
     if any(p.startswith(".github/") for p in quiet):
         notes.append("CI files changed: look at the workflow run itself")
     if any(p.startswith("src/metal/") for p in quiet):
-        notes.append("Mac engine files changed: macos.yml builds them; no Mac of ours tests them")
+        notes.append("Mac engine files changed: not built by CI; no Mac of ours tests them")
     return {"full": {m: v for m, v in why.items() if v}, "smoke": [m for m, v in why.items() if not v],
             "builds": [e for e in ENGINES if e in builds], "python": dict(PY_SUITES),
             "cpp_tests": [p for p in tests if not p.endswith(".py") and not p.endswith(".mjs")],
