@@ -1,17 +1,20 @@
 """tools/test_setup_ds4.py - the setup's two models: GLM-5.3-Flash or DeepSeek-V4.1-Flash-1017 (maya.py; DeepSeek at 2.9 or
 3.5 bits) - which one the options pick, the DeepSeek downloads' manifests and URLs, the Engram tables shared between the
 quants, its config (what a setup again keeps) and its start command.
-No GPU, no network.
+No GPU or internet access required.
 
     python -m unittest tools.test_setup_ds4 -v
 """
 from pathlib import Path
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 import re
 import shutil
 import sys
 import tempfile
+from threading import Thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -1722,6 +1725,296 @@ class Download(unittest.TestCase):
         with patch.object(maya, "hf_name", lambda mm, x: x.name), patch.object(maya, "DL_STUCK", 1), \
                 self.assertRaises(SystemExit):
             maya.fetch_files(m, [s], [s], {s: (src / "nothing-here.gguf").as_uri()})
+
+    def fetch(self, m: dict, missing: list, urls: dict, **patched):
+        """fetch_files at small sizes (DL_STREAMS 4, DL_PIECE 10,000, DL_SEG_MIN 1,000: a 100,000-byte file comes as
+        10 pieces, 4 connections at a time): the curl commands it ran.  patched: a maya.py name and what it stands
+        for instead (http_size returning None: a size its server does not tell)."""
+        seen, real = [], maya.subprocess.Popen
+
+        def popen(cmd, *x, **k):
+            seen.append(cmd)
+            return real(cmd, *x, **k)
+        small = dict(hf_name=lambda mm, x: x.name, DL_STREAMS=4, DL_PIECE=10_000, DL_SEG_MIN=1_000)
+        with patch.object(maya.subprocess, "Popen", popen), patch.multiple(maya, **dict(small, **patched)):
+            maya.fetch_files(m, list(urls), missing, urls)
+        return seen
+
+    def big(self, size=100_000):
+        """One file of `size` bytes: its entry for fetch_files, its path, its bytes and its file:// URL."""
+        src, dst, data, m = self.files(n=1, size=size)
+        (name, b), = data.items()
+        return m, dst / name, b, (src / name).as_uri()
+
+    def ranges(self, seen):
+        """The byte range each curl command asked for (a HEAD asks for none)."""
+        return [c[c.index("-r") + 1] for c in seen if "-r" in c]
+
+    def test_a_big_file_comes_as_pieces_fetched_side_by_side(self):
+        """A file that is one of few big ones is cut into pieces fetched side by side, a connection each and
+        DL_STREAMS at a time, each appended to the file as soon as it is whole: the file is the source's bytes and
+        no piece is left."""
+        m, s, b, url = self.big()
+        seen = self.fetch(m, [s], {s: url})
+        self.assertEqual(s.read_bytes(), b)
+        self.assertEqual(list(p.name for p in s.parent.iterdir()), [s.name])
+        self.assertEqual(self.ranges(seen), [f"{a}-{e - 1}" for a, e in maya.split_of(0, len(b), 10)])
+
+    def test_each_piece_resumes_from_its_size(self):
+        """Pieces an earlier run left are used where they are: a whole one is appended, a half one is kept as far as
+        it goes and the rest of the file is fetched after it, into a new piece - the file is the source's bytes,
+        with nothing fetched twice."""
+        m, s, b, url = self.big()
+        (a, e), (c, _) = maya.split_of(30_000, len(b), 3)[:2]   # (the file held 30,000 bytes when they were cut)
+        s.write_bytes(b[:30_000])
+        maya.part_path(s, a).write_bytes(b[a:e])        # whole
+        maya.part_path(s, c).write_bytes(b[c:c + 500])   # partly: what a curl that stopped had got
+        seen = self.fetch(m, [s], {s: url})
+        self.assertEqual(s.read_bytes(), b)
+        self.assertEqual(list(p.name for p in s.parent.iterdir()), [s.name])
+        start = c + 500
+        count = -(-(len(b) - start) // 10_000)
+        self.assertEqual(self.ranges(seen), [f"{a}-{end - 1}" for a, end in maya.split_of(start, len(b), count)])
+
+    def test_a_piece_whose_curl_stopped_is_kept_and_the_rest_fetched_after_it(self):
+        """A piece's curl that stops before the end of its range (a dropped line): what it got is kept, and the
+        range's rest is fetched at once into the piece that starts where it ended - nothing is fetched twice."""
+        m, s, b, url = self.big()
+        (a, e), _ = maya.split_of(0, len(b), 10)[:2]
+        seen, real, dropped = [], maya.subprocess.Popen, []
+
+        class Stopped:                                  # the first piece's curl: 100 bytes, then the line drops
+            def poll(self):
+                return 18
+
+            def communicate(self):
+                return b"", b"curl: (18) transfer closed with outstanding read data remaining"
+
+            def terminate(self):
+                pass
+
+        def popen(cmd, *x, **k):
+            seen.append(cmd)
+            if dropped:                                 # (only the first one)
+                return real(cmd, *x, **k)
+            dropped.append(cmd)
+            Path(cmd[cmd.index("-o") + 1]).write_bytes(b[a:a + 100])
+            return Stopped()
+        self.fetch(m, [s], {s: url}, subprocess=SimpleNamespace(Popen=popen, DEVNULL=-3, PIPE=-1))
+        self.assertEqual((s.read_bytes(), list(p.name for p in s.parent.iterdir())), (b, [s.name]))
+        # (the dropped attempt asked for the whole piece; the rest, from where it stopped, was asked for once)
+        self.assertEqual(self.ranges(seen[:1]), [f"{a}-{e - 1}"])
+        self.assertEqual(self.ranges(seen).count(f"{a + 100}-{e - 1}"), 1)
+
+    def test_a_join_stopped_half_way_goes_on_from_where_the_file_ends(self):
+        """A join stopped after the first piece was appended and 123 bytes of the second: the rest of that piece,
+        then the others, are appended and nothing is fetched again - the file is the source's bytes."""
+        m, s, b, url = self.big()
+        pieces = maya.split_of(0, len(b), 4)
+        s.write_bytes(b[:pieces[0][1]] + b[pieces[1][0]:pieces[1][0] + 123])   # (the first piece: appended, gone)
+        for a, e in pieces[1:]:                     # (the others are still there, whole)
+            maya.part_path(s, a).write_bytes(b[a:e])
+        self.assertEqual(self.fetch(m, [s], {s: url}), [])
+        self.assertEqual(s.read_bytes(), b)
+        self.assertEqual(list(p.name for p in s.parent.iterdir()), [s.name])
+
+    def test_a_piece_whose_file_could_not_be_deleted_is_skipped_and_dropped(self):
+        """A piece that is in the file already (its deleting failed: Windows, a program had it open) is skipped: the
+        ones after it are appended, and it is dropped when it can be."""
+        m, s, b, url = self.big()
+        pieces = maya.split_of(0, len(b), 4)
+        s.write_bytes(b[:pieces[1][1]])              # (two pieces in the file; the first one's piece is still there)
+        maya.part_path(s, pieces[0][0]).write_bytes(b[pieces[0][0]:pieces[0][1]])
+        for a, e in pieces[2:]:
+            maya.part_path(s, a).write_bytes(b[a:e])
+        self.assertEqual(self.fetch(m, [s], {s: url}), [])
+        self.assertEqual(s.read_bytes(), b)
+        self.assertEqual(list(p.name for p in s.parent.iterdir()), [s.name])
+
+    def test_restart_fills_a_gap_before_a_saved_piece(self):
+        m, s, b, url = self.big()
+        s.write_bytes(b[:30_000])
+        maya.part_path(s, 40_000).write_bytes(b[40_000:50_000])
+        seen = self.fetch(m, [s], {s: url})
+        self.assertEqual(s.read_bytes(), b)
+        self.assertEqual(list(p.name for p in s.parent.iterdir()), [s.name])
+        ranges = [tuple(map(int, r.split("-"))) for r in self.ranges(seen)]
+        self.assertEqual(sum(end - start + 1 for start, end in ranges), 60_000)
+        self.assertTrue(all(end < 40_000 or start >= 50_000 for start, end in ranges))
+        self.assertTrue(all(end - start < 10_000 for start, end in ranges))
+
+    def test_a_retry_does_not_refetch_bytes_joined_while_curl_runs(self):
+        m, s, data, url = self.big(size=20_000)
+        requests = []
+
+        class Transfer:
+            def __init__(self, cmd):
+                self.start, self.end = map(int, cmd[cmd.index("-r") + 1].split("-"))
+                self.output = Path(cmd[cmd.index("-o") + 1])
+                self.started_again = (self.start, self.end) in requests
+                requests.append((self.start, self.end))
+                self.pending = self.start != 0
+                self.output.write_bytes(data[:100] if self.start == 0 and not self.started_again else b"")
+
+            def poll(self):
+                if self.started_again:
+                    return 7
+                if self.start == 0:
+                    return 18
+                if self.pending:
+                    self.pending = False
+                    return None
+                self.output.write_bytes(data[self.start:self.end + 1])
+                return 0
+
+            def communicate(self):
+                return b"", b"connection closed"
+
+            def terminate(self):
+                pass
+
+        proc = SimpleNamespace(Popen=lambda cmd, **kw: Transfer(cmd), DEVNULL=-3, PIPE=-1)
+        self.fetch(m, [s], {s: url}, subprocess=proc, DL_STREAMS=2, DL_STUCK=1)
+        self.assertEqual(requests, [(0, 9_999), (10_000, 19_999), (100, 9_999)])
+        self.assertEqual(s.read_bytes(), data)
+
+    def http_file(self, data, *, ranges=True, head_length=True):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_HEAD(self):
+                if self.path == "/redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "/file")
+                    self.send_header("Content-Length", "0")
+                elif self.path == "/no-head":
+                    self.send_response(405)
+                    self.send_header("Content-Length", "26")
+                else:
+                    self.send_response(200)
+                    if head_length:
+                        self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+
+            def do_GET(self):
+                body = data
+                request = self.headers.get("Range")
+                if ranges and request:
+                    start, end = request.removeprefix("bytes=").split("-")
+                    start, end = int(start), int(end) if end else len(data) - 1
+                    body = data[start:end + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+                else:
+                    self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except ConnectionError:
+                    pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}"
+
+    def test_head_uses_the_final_successful_response(self):
+        _, s, data, _ = self.big(size=20_000)
+        base = self.http_file(data, head_length=False)
+        self.assertIsNone(maya.http_size(base + "/redirect"))
+        self.assertIsNone(maya.http_size(base + "/no-head"))
+        s.write_bytes(data[:2_000])
+        seen = self.fetch({"download_gb": 0.001}, [s], {s: base + "/redirect"}, DL_STUCK=1)
+        self.assertEqual(self.ranges(seen), [])
+        self.assertEqual(s.read_bytes(), data)
+
+    def test_a_server_that_ignores_ranges_falls_back_to_a_single_stream(self):
+        m, s, data, _ = self.big(size=20_000)
+        base = self.http_file(data, ranges=False)
+        for segmented in (True, False):
+            with self.subTest(segmented=segmented):
+                s.write_bytes(data[:2_000])
+                seen = self.fetch(m, [s], {s: base + "/file"}, DL_STUCK=1,
+                                  DL_SEG_MIN=1_000 if segmented else 32_000)
+                self.assertEqual(bool(self.ranges(seen)), segmented)
+                self.assertEqual(seen[-1][seen[-1].index("-o") + 1], str(s))
+                self.assertNotIn("-C", seen[-1])
+                self.assertEqual(s.read_bytes(), data)
+                self.assertEqual(list(s.parent.iterdir()), [s])
+
+    def test_restart_validates_http_piece_headers_before_reusing_bytes(self):
+        m, s, data, _ = self.big(size=30_000)
+        good = maya.part_path(s, 10_000)
+        good.write_bytes(data[10_000:12_000])
+        maya.piece_headers(good).write_bytes(b"HTTP/1.1 206 Partial Content\r\n"
+                                            b"Content-Range: bytes 10000-19999/30000\r\n\r\n")
+        bad = maya.part_path(s, 20_000)
+        bad.write_bytes(data[:500])
+        maya.piece_headers(bad).write_bytes(b"HTTP/1.1 200 OK\r\nContent-Length: 30000\r\n\r\n")
+        base = self.http_file(data)
+        seen = self.fetch(m, [s], {s: base + "/file"}, DL_STUCK=1)
+        self.assertEqual(self.ranges(seen), ["0-9999", "12000-20999", "21000-29999"])
+        self.assertEqual(s.read_bytes(), data)
+        self.assertEqual(list(s.parent.iterdir()), [s])
+
+    def test_linked_drive_credits_saved_pieces_without_counting_joined_bytes_twice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, other = Path(tmp) / "model", Path(tmp) / "other"
+            home.mkdir()
+            other.mkdir()
+            shard, target = home / "model.gguf", other / "model.gguf"
+            target.write_bytes(b"x" * 6_000)
+            shard.write_bytes(target.read_bytes())
+            maya.part_path(target, 0).write_bytes(b"x" * 6_000)  # already in the shard
+            maya.part_path(target, 6_000).write_bytes(b"x" * 8_000)
+            model = {"about": "test", "repo": "r", "folder": "", "revision": "v", "download_gb": 20_000 / 1e9,
+                     "files": {shard.name: 20_000}, "sha256": {}}
+            realpath = os.path.realpath
+            with patch.object(type(shard), "is_symlink", lambda p: p == shard), \
+                    patch.object(os.path, "realpath", lambda p: str(target) if p == shard else realpath(p)), \
+                    patch.object(maya, "disk_of", lambda p: 2 if p == other else 1), \
+                    patch.object(maya.shutil, "disk_usage", return_value=SimpleNamespace(free=3_000_008_000)), \
+                    patch.object(maya.shutil, "which", return_value="curl"), \
+                    patch.object(maya, "rotational", return_value=False), patch.object(maya, "say"), \
+                    patch.object(maya, "ask", return_value="n"):
+                linked = maya.linked_downloads(model, home, [shard])
+                self.assertEqual(linked[str(other)][1], 6_000 / 1e9)
+                self.assertFalse(maya.offer_download(args(download_model=False), "test", home, [shard], model))
+
+    def test_a_size_the_table_does_not_list_is_asked_of_the_server(self):
+        """A file whose size the table does not list (a GGUF it lists by sha256 only) is asked of the server with
+        one HEAD, and comes as pieces too; with no answer, over one connection into the file."""
+        m, s, b, url = self.big()
+        self.assertEqual(maya.http_size(url), len(b))
+        seen = self.fetch({"download_gb": 0.001}, [s], {s: url})
+        self.assertEqual((s.read_bytes(), len(self.ranges(seen))), (b, 10))   # (seen: the HEAD too)
+        s.unlink()
+        seen = self.fetch({"download_gb": 0.001}, [s], {s: url}, http_size=lambda *a: None)
+        self.assertEqual((s.read_bytes(), [c[c.index("-o") + 1] for c in seen]), (b, [str(s)]))
+
+    def test_pieces_of_a_whole_file_are_dropped(self):
+        """A whole file's pieces (a join that could not delete its last one) are dropped on the next download."""
+        src, dst, data, _ = self.files(n=2)
+        names = sorted(data)
+        whole, other = (dst / n for n in names)
+        whole.write_bytes(data[names[0]])
+        maya.part_path(whole, 1_000).write_bytes(b"x" * 10)
+        m = {"files": {n: len(data[n]) for n in names}, "download_gb": 0.001}
+        self.fetch(m, [other], {whole: (src / names[0]).as_uri(), other: (src / names[1]).as_uri()})
+        self.assertEqual((sorted(p.name for p in dst.iterdir()), other.read_bytes()),
+                         (names, data[names[1]]))
+
+    def test_how_many_pieces(self):
+        """Enough pieces that the files together keep DL_STREAMS connections busy and no piece is over DL_PIECE;
+        files enough to fill the connections, or little left of a file: one connection each, into the file."""
+        gb = 1_000_000_000
+        self.assertEqual(maya.piece_count(112 * gb, 1), -(-112 * gb // maya.DL_PIECE))     # (one file)
+        self.assertEqual(maya.piece_count(2 * gb, 10), -(-2 * gb // maya.DL_PIECE))       # (ten files: 4 pieces each)
+        self.assertEqual(maya.piece_count(2 * gb, maya.DL_STREAMS), 1)   # (16 files: a connection each)
+        self.assertEqual([maya.piece_count(n << 20, 1) for n in (50, 100, 200)], [1, 1, 3])   # (little left)
 
 
 class Start(unittest.TestCase):
