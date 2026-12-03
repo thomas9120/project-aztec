@@ -76,3 +76,6 @@ build-vision.bat
 /maya-nightly-*.log
 /maya-nightly-*.tokens.json
 /data/golden/
+lt-picks.txt
+data/ik2-draft-ids-2ab3e71099.txt
+data/ik2-drafting.txt
