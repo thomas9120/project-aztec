@@ -3124,6 +3124,16 @@ __host__ __device__ inline float decode_value_q2_fp4(int type, const uint8_t* bl
         const uint8_t q = b[1 + (i & 15)];
         return fp4_code(i < 16 ? (uint32_t) (q & 0xF) : (uint32_t) (q >> 4)) * e8m0_half(b[0]);
     }
+    if (type == kQ5_1) {   // d, m, qh [4], qs [16]: 32 5-bit unsigned values (low nibbles + qh[0..15], high + qh[16..31])
+        const uint8_t* b = blocks + (v / 32) * 24;
+        const int i = (int) (v % 32);
+        const float d = half_bits_to_float((uint16_t) (b[0] | (b[1] << 8)));
+        const float m = half_bits_to_float((uint16_t) (b[2] | (b[3] << 8)));
+        const uint32_t qh = (uint32_t) b[4] | ((uint32_t) b[5] << 8) | ((uint32_t) b[6] << 16) | ((uint32_t) b[7] << 24);
+        const uint8_t q = b[8 + (i & 15)];
+        const int x = (i < 16 ? (int) (q & 0xF) : (int) (q >> 4)) | (int) (((qh >> i) & 1u) << 4);
+        return (float) x * d + m;
+    }
     return 0.0f;
 }
 
@@ -3279,7 +3289,7 @@ __device__ __forceinline__ float sum_f4x8(const float4 (&xv)[8]) {
 // IQ experts' gate + up kernel needs a third more registers with these two in, so fewer of its blocks run at once):
 // on NVIDIA and AMD the kernels of the other types are built without them, and a launch takes the kernel with them
 // only for a matrix of these types (sub32_kern, qf_type below).
-__device__ __host__ __forceinline__ bool qf_type(int type) { return type == kQ2_0 || type == kMXFP4; }
+__device__ __host__ __forceinline__ bool qf_type(int type) { return type == kQ2_0 || type == kMXFP4 || type == kQ5_1; }
 template <bool QF = true>
 __device__ __host__ __forceinline__ bool sub32_type(int type) {
     return type == kIQ2_XXS || type == kIQ2_XS || type == kIQ2_S || type == kIQ3_S || type == kIQ4_NL ||
@@ -3422,6 +3432,23 @@ __device__ __forceinline__ float sub32_dot(int type, const uint8_t* w, int sb, c
         }
         return e8m0_half(b[0]) * a;
     }
+    if (QF && type == kQ5_1) {   // a block (24 bytes: d, m, qh [4], qs [16] - low nibbles + qh[0..15], high + qh[16..31])
+        const uint8_t* b = w + (size_t) sb * 24;
+        const float d = half_bits_to_float((uint16_t) ld2u(b));
+        const float m = half_bits_to_float((uint16_t) ld2u(b + 2));
+        const uint32_t qh = ld4u(b + 4);
+        float aq = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t q4 = ld4u(b + 8 + 4 * k);
+            const uint32_t h0 = qh >> (4 * k);
+            const uint32_t h1 = qh >> (16 + 4 * k);
+            const uint32_t hi0 = ((h0 & 1u) << 4) | ((h0 & 2u) << 11) | ((h0 & 4u) << 18) | ((h0 & 8u) << 25);
+            const uint32_t hi1 = ((h1 & 1u) << 4) | ((h1 & 2u) << 11) | ((h1 & 4u) << 18) | ((h1 & 8u) << 25);
+            aq += dot_u32_f4((q4 & 0x0F0F0F0Fu) | hi0, xv[k]) + dot_u32_f4(((q4 >> 4) & 0x0F0F0F0Fu) | hi1, xv[4 + k]);
+        }
+        return d * aq + m * sum_f4x8(xv);
+    }
     if (type == kIQ4_NL) {   // as IQ4_XS's sub-block, a block of its own
         const uint8_t* b = w + (size_t) sb * 18;
         const float d = half_bits_to_float((uint16_t) (b[0] | (b[1] << 8)));
@@ -3531,6 +3558,19 @@ __device__ __forceinline__ void sub32_values(int type, const uint8_t* w, int sb,
         for (int j = 0; j < 16; ++j) {
             const uint8_t q = b[1 + j];
             y[j] = fp4_code(q & 0xFu) * d, y[16 + j] = fp4_code((uint32_t) (q >> 4)) * d;
+        }
+    } else if (QF && type == kQ5_1) {
+        const uint8_t* b = w + (size_t) sb * 24;
+        const float d = half_bits_to_float((uint16_t) ld2u(b));
+        const float m = half_bits_to_float((uint16_t) ld2u(b + 2));
+        const uint32_t qh = ld4u(b + 4);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t q = b[8 + j];
+            const int x0 = (q & 0xF) | (int) (((qh >> j) & 1u) << 4);
+            const int x1 = (q >> 4) | (int) (((qh >> (j + 16)) & 1u) << 4);
+            y[j] = (float) x0 * d + m;
+            y[16 + j] = (float) x1 * d + m;
         }
     } else if (type == kIQ4_NL) {
         const uint8_t* b = w + (size_t) sb * 18;
@@ -8749,7 +8789,7 @@ void argmax_gemv_i8(const int8_t* W, int ld, const float* xs, const float* base,
 }
 
 int block_values(int type) {
-    return type == kNVFP4 || type == kQ2_0 ? 64 : type == kQ8_0 || type == kIQ4_NL || type == kMXFP4 ? 32
+    return type == kNVFP4 || type == kQ2_0 ? 64 : type == kQ8_0 || type == kIQ4_NL || type == kMXFP4 || type == kQ5_1 ? 32
          : type == kQ4_K || type == kQ5_K || type == kQ6_K || type == kIQ2_XXS || type == kIQ2_XS ||
                   type == kIQ3_XXS || type == kIQ3_S || type == kIQ2_S || type == kIQ4_XS || type == kIQ1_S ||
                   type == kIQ1_M
@@ -8760,7 +8800,8 @@ size_t block_bytes(int type) {
     return type == kNVFP4 ? 36 : type == kQ8_0 ? 34 : type == kIQ4_NL ? 18 : type == kQ4_K ? 144
          : type == kQ5_K ? 176 : type == kQ6_K ? 210 : type == kIQ2_XXS ? 66 : type == kIQ2_XS ? 74
          : type == kIQ3_XXS ? 98 : type == kIQ3_S ? 110 : type == kIQ2_S ? 82 : type == kIQ4_XS ? 136
-         : type == kIQ1_S ? 50 : type == kIQ1_M ? 56 : type == kQ2_0 ? 18 : type == kMXFP4 ? 17 : 0;
+         : type == kIQ1_S ? 50 : type == kIQ1_M ? 56 : type == kQ2_0 ? 18 : type == kMXFP4 ? 17
+         : type == kQ5_1 ? 24 : 0;
 }
 
 template <int WARPS, int ROWS>
@@ -8966,7 +9007,8 @@ void down(sycl::queue& q, const uint8_t* const* blob, int S, size_t off_down, co
 // sub32_dot's and the portable kernel's order (a lane's sub-blocks in turn, the lanes folded 16, 8, 4, 2, 1): its
 // bits.  TY: the type, the kernel's own (the other types' code is not built into it).
 inline bool sub32_fast(int ty) {
-    return ty == kIQ1_S || ty == kIQ2_XXS || ty == kIQ2_XS || ty == kIQ2_S || ty == kQ2_0 || ty == kMXFP4;
+    return ty == kIQ1_S || ty == kIQ2_XXS || ty == kIQ2_XS || ty == kIQ2_S || ty == kQ2_0 || ty == kMXFP4 ||
+           ty == kQ5_1;
 }
 template <int TY, int R>
 void gate_up32(sycl::queue& q, const uint8_t* const* blob, const int* tok, int S, size_t eb0, const float* x, int C,
@@ -9347,6 +9389,7 @@ bool attn_split_launch(cudaStream_t s, const float* qv, const float* r, const KV
         else if (ty == kIQ2_XS) IK2_XE_BY_ROWS(fn, kIQ2_XS, __VA_ARGS__);   \
         else if (ty == kIQ2_S) IK2_XE_BY_ROWS(fn, kIQ2_S, __VA_ARGS__);     \
         else if (ty == kQ2_0) IK2_XE_BY_ROWS(fn, kQ2_0, __VA_ARGS__);       \
+        else if (ty == kQ5_1) IK2_XE_BY_ROWS(fn, kQ5_1, __VA_ARGS__);       \
         else IK2_XE_BY_ROWS(fn, kMXFP4, __VA_ARGS__);                       \
     } while (0)
 }  // namespace xe
@@ -10240,7 +10283,7 @@ void decode_f16(int type, const uint8_t* blocks, size_t n, uint16_t* out, cudaSt
 }
 void decode_f32(int type, const uint8_t* blocks, size_t n, float* out, cudaStream_t s) {
     if (!n) return;
-    if (type == kQ2_0 || type == kMXFP4) {
+    if (qf_type(type)) {
         MAYA_LAUNCH(grid(n), kBlk, s, decode_f32_q2_fp4_kernel)(type, blocks, n, out);
         check("decode_f32_q2_fp4");
         return;
@@ -10249,7 +10292,7 @@ void decode_f32(int type, const uint8_t* blocks, size_t n, float* out, cudaStrea
     check("decode_f32");
 }
 void decode_host(int type, const uint8_t* blocks, size_t n, float* out) {
-    if (type == kQ2_0 || type == kMXFP4) {
+    if (qf_type(type)) {
         for (size_t i = 0; i < n; ++i) out[i] = decode_value_q2_fp4(type, blocks, i);
         return;
     }
