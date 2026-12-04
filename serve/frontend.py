@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import jinja2
+import jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from serve.response_schema import json_instruction, with_system_note
@@ -39,6 +40,23 @@ TemplateError = jinja2.exceptions.TemplateError
 
 
 # ------------------------------------------------------------------------------------------------ template
+class _GenerationBlock(jinja2.ext.Extension):
+    """Hugging Face's `{% generation %}...{% endgeneration %}` - the assistant-token loss mask its
+    apply_chat_template understands.  It marks where an assistant turn starts for training, so rendering it is
+    its body and nothing else; without this, Qwen4's template (and any other HF template that uses it) fails to
+    compile in plain Jinja2."""
+
+    tags = {"generation"}
+
+    def parse(self, parser):
+        lineno = next(parser.stream).lineno
+        body = parser.parse_statements(("name:endgeneration",), drop_needle=True)
+        return jinja2.nodes.CallBlock(self.call_method("_render"), [], [], body).set_lineno(lineno)
+
+    def _render(self, caller):
+        return caller()
+
+
 class ChatTemplate:
     """The model's chat template, rendered with the same Jinja settings as transformers' apply_chat_template."""
 
@@ -49,7 +67,8 @@ class ChatTemplate:
         def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
             return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
 
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols",
+                                                                                               _GenerationBlock])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
@@ -100,6 +119,9 @@ class ChatTemplate:
         self.ling = "<|role_end|>" in self.source and "detailed thinking on" in self.source
         if self.ling:   # (Ling's sets enable_thinking = true only as its default when none is given: not CYBER-FROST's)
             self.forced_thinking = False
+        # Qwen3.8 speaks low / medium / xhigh (aliasing high -> xhigh); Qwen4 speaks low / high / xhigh / off and
+        # rejects "medium" (#1541).  Pick the map from the template's own effort words so neither family breaks.
+        self.qwen_effort = _qwen_effort_map(self.source)
 
     def effort_shown(self, value) -> str | None:
         """Hy4-flash / Ling-3.2-air: a thinking level as given (a config's, a client's) -> the level this model really
@@ -218,8 +240,8 @@ class ChatTemplate:
         elif self.glm_dsa and self.dialect.kind == "glm":
             off = kwargs.pop("enable_thinking", True) is False
             kwargs.update(self.dialect.template_kwargs(kwargs.pop("reasoning_effort", None), off))
-        elif kwargs.get("reasoning_effort") in QWEN_EFFORT and not self.deepseek:
-            kwargs["reasoning_effort"] = QWEN_EFFORT[kwargs["reasoning_effort"]]
+        elif kwargs.get("reasoning_effort") in self.qwen_effort and not self.deepseek:
+            kwargs["reasoning_effort"] = self.qwen_effort[kwargs["reasoning_effort"]]
         if add_generation_prompt and not self.glm_effort:
             # The parser treats a generated turn as reasoning unless explicitly disabled. Pass
             # that same default to templates which use enable_thinking; templates which ignore it
@@ -275,6 +297,27 @@ EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false":
           "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max", "maximum": "max",
           "auto": AUTO, "default": AUTO}
 QWEN_EFFORT = {"low": "low", "high": "medium", "max": "xhigh"}   # the same levels in a Qwen3.x template's words
+QWEN4_EFFORT = {"low": "low", "high": "high", "max": "xhigh"}    # Qwen4's template: low / high / xhigh / off (no medium)
+
+_EFFORT_LIST_RE = re.compile(r"\b\w*reasoning_effort\s+(?:not\s+|is\s+)?in\s*[\[(]([^\])]*)[\])]")
+_EFFORT_EQ_RE = re.compile(r"""\b\w*reasoning_effort\s*==\s*['"]([A-Za-z_]+)['"]""")
+_QUOTED_WORD_RE = re.compile(r"""['"]([A-Za-z_]+)['"]""")
+
+
+def _qwen_effort_map(source: str) -> dict[str, str]:
+    """Select Qwen3.8's (low/medium/xhigh) or Qwen4's (low/high/xhigh) effort map from the template's own words."""
+    words: set[str] = set()
+    for m in _EFFORT_LIST_RE.finditer(source):
+        words.update(w.lower() for w in _QUOTED_WORD_RE.findall(m.group(1)))
+    words.update(w.lower() for w in _EFFORT_EQ_RE.findall(source))
+    if "medium" in words:
+        return QWEN_EFFORT
+    if "high" in words:
+        return QWEN4_EFFORT
+    if (re.search(r"""['"]xhigh['"]""", source) and re.search(r"""['"]high['"]""", source)
+            and not re.search(r"""['"]medium['"]""", source)):
+        return QWEN4_EFFORT
+    return QWEN_EFFORT
 # MiniMax-M3.1's template has five (low, medium, high, xhigh, max): the client's own word among them reaches it
 # (effort_kwargs' "effort_name"), the other templates get the four above
 EFFORT_NAMES = ("low", "medium", "high", "xhigh", "max")

@@ -83,6 +83,73 @@ class Family(unittest.TestCase):
         self.assertIn("<think>\n\n</think>\n\n391<|im_end|>", tpl.render(m, t, **kw))
 
 
+class Qwen4Effort(unittest.TestCase):
+    """Issue #1541: Qwen4 templates accept xhigh / high / low / off (not medium), whereas Qwen3.8 accepts
+    xhigh / medium / low.  Each template must receive its own effort vocabulary."""
+
+    QWEN4_TPL = (
+        "{%- if enable_thinking is undefined or enable_thinking is true -%}"
+        "{%- set eff = reasoning_effort|default('high') -%}"
+        "{%- if eff not in ('xhigh', 'high', 'low', 'off') -%}"
+        "{{- raise_exception('Unexpected reasoning effort ' ~ eff ~ '. Supported efforts are xhigh, high, low and off.') -}}"
+        "{%- endif -%}"
+        "{%- if eff == 'off' -%}"
+        "{{- raise_exception('enable_thinking=true conflicts with reasoning_effort=off') -}}"
+        "{%- endif -%}"
+        "E={{ eff }}|"
+        "{%- else -%}E=off|{%- endif -%}"
+        "{%- for m in messages -%}{% generation %}{{ m.content }}{% endgeneration %}{%- endfor -%}"
+    )
+
+    QWEN4_INDIRECT_TPL = (
+        "{%- set valid = ['xhigh', 'high', 'low', 'off'] -%}"
+        "{%- set eff = reasoning_effort|default('high') -%}"
+        "{%- if eff not in valid -%}{{- raise_exception('bad ' ~ eff) -}}{%- endif -%}"
+        "E={{ eff }}"
+    )
+
+    def _load(self, src: str) -> ChatTemplate:
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "chat_template.jinja"
+            p.write_text(src, encoding="utf-8")
+            return ChatTemplate(p)
+
+    def test_qwen4_effort_mapping_and_generation_tag(self):
+        from serve.frontend import effort_kwargs
+        tpl = self._load(self.QWEN4_TPL)
+        msgs = [{"role": "user", "content": "hi"}]
+        # Direct render (issue #1541 reproduction): high stays high, never rewritten to medium
+        self.assertEqual(tpl.render(msgs, reasoning_effort="high", enable_thinking=True), "E=high|hi")
+        for client, want in (("low", "low"), ("medium", "high"), ("high", "high"),
+                             ("xhigh", "xhigh"), ("max", "xhigh"), ("none", "off")):
+            with self.subTest(client=client):
+                out = tpl.render(msgs, **effort_kwargs(client))
+                self.assertEqual(out, f"E={want}|hi")
+
+    def test_qwen4_indirect_effort_list(self):
+        from serve.frontend import effort_kwargs
+        tpl = self._load(self.QWEN4_INDIRECT_TPL)
+        msgs = [{"role": "user", "content": "hi"}]
+        self.assertEqual(tpl.render(msgs, **effort_kwargs("high")), "E=high")
+        self.assertEqual(tpl.render(msgs, **effort_kwargs("max")), "E=xhigh")
+        self.assertEqual(tpl.render(msgs, **effort_kwargs("low")), "E=low")
+
+    def test_qwen38_keeps_medium_mapping(self):
+        from serve.frontend import QWEN_EFFORT, effort_kwargs
+        tpl = ChatTemplate(QWEN)
+        self.assertEqual(tpl.qwen_effort, QWEN_EFFORT)
+        msgs = [{"role": "user", "content": "hi"}]
+        # high maps to medium on Qwen3.8 (no xhigh/low instructions inserted)
+        out_high = tpl.render(msgs, **effort_kwargs("high"))
+        out_max = tpl.render(msgs, **effort_kwargs("max"))
+        out_low = tpl.render(msgs, **effort_kwargs("low"))
+        self.assertNotIn("Reasoning effort is set to xhigh", out_high)
+        self.assertNotIn("Reasoning effort is set to low", out_high)
+        self.assertIn("Reasoning effort is set to xhigh", out_max)
+        self.assertIn("Reasoning effort is set to low", out_low)
+
+
 class ServerClose(unittest.TestCase):
     """The thinking closed by the server (its budget at a sentence's or line's end): the tokens the engine goes on from
     are the ones the next request's history renders for that turn, so the next message continues the session."""

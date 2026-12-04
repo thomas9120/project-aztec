@@ -85,6 +85,15 @@ void q2_0_gguf_rows_multi(const uint8_t*, size_t, int, const ActQ* const*, int, 
 void q2_0_gguf_rows_multi_avx2(const uint8_t*, size_t, int, const ActQ* const*, int, float* const*, int, int) {
     unsupported("the Q2_0 GGUF row kernel");
 }
+void s2_gu_rows_avx2(const uint8_t*, const ActQ&, float*, int, int) { unsupported("the Q2_0 AVX2 expert kernel"); }
+void s2_down_rows_avx2(const uint8_t*, const ActQ&, float*, int, int) { unsupported("the Q2_0 AVX2 expert kernel"); }
+void s2_gu_rows_multi_avx2(const uint8_t*, const ActQ* const*, int, float* const*, int, int) {
+    unsupported("the Q2_0 AVX2 expert kernel");
+}
+void s2_down_rows_multi_avx2(const uint8_t*, const ActQ* const*, int, float* const*, int, int) {
+    unsupported("the Q2_0 AVX2 expert kernel");
+}
+void s2_expert_avx2_q(const uint8_t*, const ActQ&, float*) { unsupported("the Q2_0 AVX2 expert kernel"); }
 void s2_expert_scalar(const uint8_t*, const float*, float*, bool) { unsupported("the Q2_0 scalar oracle"); }
 
 bool iq512_supported(int) noexcept { return false; }
