@@ -134,7 +134,7 @@ def read_gguf_info(path: Path) -> dict | None:
             if magic != GGUF_MAGIC:
                 return None
             meta: dict = {}
-            wanted_suffixes = (".block_count", ".expert_count", ".context_length")
+            wanted_suffixes = (".block_count", ".embedding_length", ".expert_count", ".context_length")
             wanted_exact = {"general.architecture", "general.type", "general.name", "general.basename",
                             "general.size_label", "split.no", "split.count", "clip.projector_type"}
             for _ in range(min(n_kv, 96)):
@@ -148,8 +148,12 @@ def read_gguf_info(path: Path) -> dict | None:
                     etype = _read_u32(f)
                     count = _read_u64(f)
                     if etype == GGUF_STR:
-                        # String arrays (e.g. tokenizer vocab) come after architecture/geometry keys; stop fast
-                        break
+                        # The vocabulary follows the geometry, but arrays like general.tags can precede it.
+                        if key.startswith("tokenizer."):
+                            break
+                        for _ in range(count):
+                            _read_str(f)
+                        continue
                     esize = GGUF_SCALAR.get(etype)
                     if esize is None:
                         break
@@ -167,6 +171,7 @@ def read_gguf_info(path: Path) -> dict | None:
                 "name": str(meta.get("general.name") or ""),
                 "n_tensors": n_tensors,
                 "block_count": meta.get(f"{arch}.block_count") if arch else None,
+                "embedding_length": meta.get(f"{arch}.embedding_length") if arch else None,
                 "expert_count": meta.get(f"{arch}.expert_count") if arch else None,
                 "context_length": meta.get(f"{arch}.context_length") if arch else None,
                 "split_no": meta.get("split.no"),
@@ -451,14 +456,6 @@ def _inspect_gguf_file(file_path: Path, root: Path = ROOT, multi_in_dir: bool = 
         return None
     if _is_aux_gguf(file_path, info):
         return None
-    arch = info["arch"]
-    mapped = GGUF_ARCH_MAP.get(arch)
-    if mapped is None:
-        return {
-            "unsupported": True,
-            "reason": f"{file_path.name} has GGUF architecture {arch or '(unknown)'!r}, which Project Maya does not run",
-        }
-    family, label, sub = mapped
     # Resolve shard 1 if user pointed at shard 2..N
     m = SHARD_RE.search(file_path.name)
     first = file_path
@@ -467,6 +464,22 @@ def _inspect_gguf_file(file_path: Path, root: Path = ROOT, multi_in_dir: bool = 
         if cand.is_file():
             first = cand
             info = read_gguf_info(first) or info
+    arch = info["arch"]
+    # Qwen4-35B-A3B shares qwen4exp with Flash Next. The GGUF can list 40 main blocks plus one drafting block.
+    if (arch == "qwen4exp" and info["block_count"] in (40, 41)
+            and info["embedding_length"] == 2048 and info["expert_count"] == 256):
+        return {
+            "unsupported": True,
+            "reason": "Detected Qwen4-35B-A3B. Automatic setup is unavailable for this model. "
+                      "It requires a separate Qwen4-35B-A3B engine build and model pack.",
+        }
+    mapped = GGUF_ARCH_MAP.get(arch)
+    if mapped is None:
+        return {
+            "unsupported": True,
+            "reason": f"{file_path.name} has GGUF architecture {arch or '(unknown)'!r}, which Project Maya does not run",
+        }
+    family, label, sub = mapped
     present, total, missing = _shard_group(first)
     # Inkling 2: distinguish Mini (24 layers, 128 experts) vs Small (48 layers, 384 experts)
     if family == "ik2":
