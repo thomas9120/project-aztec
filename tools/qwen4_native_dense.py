@@ -18,6 +18,10 @@ model GGUF at all - without them the load stops at
 `--model-gguf` copies those rows byte-for-byte from the model file (no requantization: a Q8_0 block is
 already what this file would hold), so one output serves both kinds of pack.
 
+Ordering: run this tool BEFORE `tools/qwen4_native_rows.py`. That script rewrites the native-served rows in
+`index.txt` to kind 0 and zeroes their `dense.bin` offsets, so running it first destroys the pack's float
+copies (unless `--model-gguf` supplies them from the original model GGUF).
+
 Run: python tools/qwen4_native_dense.py --pack /path/to/qwen4-model/pack-q8 \
                                           --out  /path/to/qwen4-model/native-dense-q8.gguf \
                                           [--model-gguf /path/to/model-Q8_0.gguf ...]
@@ -43,9 +47,15 @@ SUFFIXES = (".attn_qkv.weight", ".attn_gate.weight", ".ssm_out.weight",
             ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight",
             ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight")
 KINDS = {"4": "BF16", "5": "F16", "2": "F32"}   # tools/iq_pack.py's index kinds
-# Types NativeDense reads, so a kind-0 row may be copied straight out of the model GGUF.  Q8_0 is the one a
-# Q8 pack ships; the float types cover a full-precision model whose rows the packer left in place.
-NATIVE_COPY = (Q.Q8_0, Q.F16, Q.BF16, Q.F32)
+# Types NativeDense reads (src/kernels/cuda/native_mmvq.cu:native_mmvq_supported), plus the float types for a
+# full-precision model whose rows the packer left in place.  Filtered via getattr for older gguf-py builds.
+NATIVE_COPY = tuple(
+    getattr(Q, name) for name in (
+        "Q8_0", "Q4_0", "Q5_0", "Q3_K", "Q4_K", "Q5_K", "Q6_K",
+        "IQ2_XXS", "IQ2_XS", "IQ3_XXS", "IQ4_NL", "IQ3_S", "IQ2_S", "IQ4_XS", "IQ1_M",
+        "F16", "BF16", "F32",
+    ) if hasattr(Q, name)
+)
 
 
 def to_f32(raw: bytes, kind: str) -> np.ndarray:
@@ -176,15 +186,14 @@ def main() -> int:
     copied = 0
     if native_only and args.model_gguf:
         by_name: dict[str, object] = {}
-        for path in args.model_gguf:
-            for tensor in gguf.GGUFReader(path).tensors:
-                by_name.setdefault(tensor.name, tensor)
-        meta = {}
+        meta: dict[str, object] = {}
         for path in args.model_gguf:
             reader = gguf.GGUFReader(path)
-            meta = {key: field.parts[field.data[0]] if field.data else None
-                    for key, field in reader.fields.items() if key.startswith("qwen4exp.")}
-            break
+            for tensor in reader.tensors:
+                by_name.setdefault(tensor.name, tensor)
+            for key, field in reader.fields.items():
+                if key.startswith("qwen4exp.") and key not in meta:
+                    meta[key] = field.parts[field.data[0]] if field.data else None
         for name, ne0, ne1 in native_only:
             tensor = by_name.get(name)
             if tensor is None:
@@ -194,7 +203,17 @@ def main() -> int:
                 if parent is None or source is None:
                     print("%s: not in the model GGUF either; the engine will refuse this row" % name)
                     continue
+                if source.tensor_type not in NATIVE_COPY:
+                    print("%s: parent %s is %s, not a type NativeDense reads; leaving it out"
+                          % (name, parent[0], source.tensor_type.name))
+                    continue
                 data = np.asarray(source.data)[parent[1]:parent[2]]
+                if ne1 > 0 and data.shape[0] != ne1:
+                    print("%s: sliced %d rows from %s, index says %d" % (name, data.shape[0], parent[0], ne1))
+                    return 1
+                if ne1 > 0 and source.tensor_type == Q.Q8_0 and list(data.shape) != [ne1, ne0 // 32 * 34]:
+                    print("%s: sliced blocks are %s, the index says [%d, %d]" % (name, list(data.shape), ne0, ne1))
+                    return 1
                 w.add_tensor(name, data, raw_shape=list(data.shape), raw_dtype=source.tensor_type)
                 n_bytes += data.nbytes
                 copied += 1

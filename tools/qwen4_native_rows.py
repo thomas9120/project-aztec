@@ -10,6 +10,9 @@ This rewrites those rows to the metadata-only native form (kind 0, code_bits 8, 
 serve them) and the S-form metadata is valid.  Run it on a pack that is started with --native and
 --native-dense-gguf; without those the skipped tensors have no data.
 
+Ordering: run `tools/qwen4_native_dense.py` BEFORE this script, because rewriting those rows to kind 0 zeroes
+their `dense.bin` offsets in `index.txt`.
+
 Run: python tools/qwen4_native_rows.py --pack /path/to/qwen4-pack
 """
 from __future__ import annotations
