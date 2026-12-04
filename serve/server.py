@@ -7192,7 +7192,8 @@ def make_handler(svc: Service):
                     rec["reasoning_effort"] = (effort_name if named else effort_level)(
                         svc.default_effort) or svc.default_effort
                     if getattr(svc.template, "forced_thinking", False):
-                        rec["reasoning_effort"] = QWEN_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
+                        qmap = getattr(svc.template, "qwen_effort", QWEN_EFFORT)
+                        rec["reasoning_effort"] = qmap.get(rec["reasoning_effort"], rec["reasoning_effort"])
                     if getattr(svc.template, "hy4", False) or getattr(svc.template, "ling", False):   # (none / high)
                         rec["reasoning_effort"] = svc.template.effort_shown(svc.default_effort) or \
                             rec["reasoning_effort"]
@@ -8695,7 +8696,8 @@ def main() -> int:
             (f"{svc.default_effort} of 100" if type(svc.default_effort) is int
                                                      else "none")
         if getattr(svc.template, "forced_thinking", False):   # (CYBER-FROST: Qwen's words, low / medium / xhigh)
-            level = QWEN_EFFORT.get(level, level)
+            qmap = getattr(svc.template, "qwen_effort", QWEN_EFFORT)
+            level = qmap.get(level, level)
         if getattr(svc.template, "hy4", False) or getattr(svc.template, "ling", False):   # (Hy4-flash, Ling: none / high)
             level = svc.template.effort_shown(svc.default_effort) or level
         print(f"[maya] thinking level when a request names none: {level}"
