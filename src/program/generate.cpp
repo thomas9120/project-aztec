@@ -5795,8 +5795,9 @@ int main(int argc, char** argv) {
         GpuStage& st = *stages.back();
         st.dev = split_devs[i];
         // the stage's layers: [split_at[i], split_at[i+1]) (-1: to the last).  The SESSION sizes itself to this
-        // range (a stage's QSA states only), so it must be set before that allocation.
-        st.lb = split_at[i];
+        // range (a stage's QSA states only), so it must be set before that allocation.  With --layer-split auto
+        // `split_at` is chosen later, so keep the whole table and full session until then (as stage 0 does).
+        st.lb = i < split_at.size() ? split_at[i] : 0;
         st.le = i + 1 < split_at.size() ? split_at[i + 1] : -1;
         const bool last = i + 1 == split_devs.size();
         double free_gib = 0;
@@ -5806,7 +5807,7 @@ int main(int argc, char** argv) {
         }
         const maya::core::OnDevice on(st.dev);
         // this stage's share only: the pack rows (and the native dense) of the layers it does not run
-        const std::set<std::string> skip_s = layer_skip(o.pack, skip, st.lb, st.le);
+        const std::set<std::string> skip_s = !split_at.empty() ? layer_skip(o.pack, skip, st.lb, st.le) : skip;
         uint64_t pool_s = 0;
         if (!maya::core::WeightTable::pool_bytes(o.pack, pool_s, err, skip_s.empty() ? nullptr : &skip_s)) {
             std::fprintf(stderr, "maya generate: layer split, CUDA%d weights: %s\n", st.dev, err.c_str());
@@ -7353,6 +7354,7 @@ int main(int argc, char** argv) {
         const uint64_t need = maya::prefill::Prefill::bytes_needed(g, st.ss, c);
         const int64_t blob = (int64_t) maya::kernels::cpu::expert_layout().max_blob;
         if (st.cache.slot_offsets() != nullptr) {
+            if ((uint64_t) st.cache.bytes() < need) return st.cache.slots() + 1;
             int64_t k = 0;
             while (k < st.cache.slots() &&
                    (uint64_t) (st.cache.bytes() - (int64_t) st.cache.slot_offsets()[st.cache.slots() - k]) < need) ++k;
@@ -9095,7 +9097,7 @@ int main(int argc, char** argv) {
                     return a;
                 };
                 const int64_t end_cell = std::min<int64_t>(((L + qs.page_size - 1) / qs.page_size) * qs.page_size,
-                                                           ss.qsa_states[ss.qsa_lo].max_cells);
+                                                           ss.max_cells);
                 for (int64_t i = ss.qsa_lo; i < ss.qsa_hi; ++i) {
                     const maya::core::QsaState& st = ss.qsa_states[i];
                     h_tail = hash_dev(st.idx_tail, z.tail, h_tail);
@@ -9153,7 +9155,7 @@ int main(int argc, char** argv) {
                 // KV streaming, cumulative over the process: blocks the selections named vs blocks read from RAM
                 uint64_t miss = 0, look = 0;
                 bool over = false;
-                for (int64_t i = 0; i < g.n_qsa_layers(); ++i) {
+                for (int64_t i = ss.qsa_lo; i < ss.qsa_hi; ++i) {
                     const maya::kernels::KvStreamCounters c = maya::kernels::kv_stream_counters(ss.qsa_states[i].map);
                     miss += c.misses; look += c.lookups; over = over || c.overflow;
                 }

@@ -786,7 +786,7 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
         const bool ok = is_qsa_layer(g, l)
             ? block_layer(tables, g, l, pos, pos_base, s.gdn, s.qsa_states[qsa_index], s.qsa_bufs, s.moe, s.k,
                           s.block, parts, stream, err, nullptr, s.ple.ready() ? &s.ple : nullptr)
-            : block_layer(tables, g, l, pos, pos_base, s.gdn, s.qsa_states[0], s.qsa_bufs, s.moe, s.k,
+            : block_layer(tables, g, l, pos, pos_base, s.gdn, s.qsa_states[s.qsa_lo], s.qsa_bufs, s.moe, s.k,
                           s.block, parts, stream, err, nullptr, s.ple.ready() ? &s.ple : nullptr);
         if (!ok) {
             err = "layer " + std::to_string(l) + ": " + err;

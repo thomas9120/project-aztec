@@ -180,8 +180,14 @@ constexpr size_t O_GU_SC = O_D_CODES + QN * ROW_D;
 constexpr size_t O_D_SC = O_GU_SC + 2 * QFF * B_GU * 2;
 
 template <int NT>
-void gu_rows(const uint8_t* blob, const ActQ* const* a, float* const* out, int r0, int r1) {
-    rows_split<NT>(blob, (const uint16_t*) (blob + O_GU_SC), B_GU, ROW_GU, (size_t) B_GU * 2, a, out, r0, r1);
+void gu_swiglu_rows(const uint8_t* blob, const ActQ* const* a, float* const* ff, int r0, int r1) {
+    const uint16_t* sc = (const uint16_t*) (blob + O_GU_SC);
+    float g[NT], u[NT];
+    for (int r = r0; r < r1; ++r) {
+        row_multi_split<NT>(blob + (size_t) (2 * r) * ROW_GU, sc + (size_t) (2 * r) * B_GU, B_GU, a, g);
+        row_multi_split<NT>(blob + (size_t) (2 * r + 1) * ROW_GU, sc + (size_t) (2 * r + 1) * B_GU, B_GU, a, u);
+        for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.0f + std::exp(-g[t]))) * u[t];
+    }
 }
 template <int NT>
 void down_rows(const uint8_t* blob, const ActQ* const* a, float* const* out, int r0, int r1) {
@@ -194,7 +200,7 @@ void down_rows(const uint8_t* blob, const ActQ* const* a, float* const* out, int
 void s2_gu_rows_avx2(const uint8_t* blob, const ActQ& a, float* ff, int r0, int r1) {
     const ActQ* ap[1] = {&a};
     float* op[1] = {ff};
-    gu_rows<1>(blob, ap, op, r0, r1);
+    gu_swiglu_rows<1>(blob, ap, op, r0, r1);
 }
 
 void s2_down_rows_avx2(const uint8_t* blob, const ActQ& a2, float* out, int r0, int r1) {
@@ -205,10 +211,10 @@ void s2_down_rows_avx2(const uint8_t* blob, const ActQ& a2, float* out, int r0, 
 
 void s2_gu_rows_multi_avx2(const uint8_t* blob, const ActQ* const* a, int nt, float* const* ff, int r0, int r1) {
     switch (nt) {
-        case 1: gu_rows<1>(blob, a, ff, r0, r1); break;
-        case 2: gu_rows<2>(blob, a, ff, r0, r1); break;
-        case 3: gu_rows<3>(blob, a, ff, r0, r1); break;
-        case 4: gu_rows<4>(blob, a, ff, r0, r1); break;
+        case 1: gu_swiglu_rows<1>(blob, a, ff, r0, r1); break;
+        case 2: gu_swiglu_rows<2>(blob, a, ff, r0, r1); break;
+        case 3: gu_swiglu_rows<3>(blob, a, ff, r0, r1); break;
+        case 4: gu_swiglu_rows<4>(blob, a, ff, r0, r1); break;
         default:
             for (int t0 = 0; t0 < nt; t0 += 4) {
                 const int k = nt - t0 < 4 ? nt - t0 : 4;
@@ -232,15 +238,10 @@ void s2_down_rows_multi_avx2(const uint8_t* blob, const ActQ* const* a2, int nt,
 }
 
 void s2_expert_avx2_q(const uint8_t* blob, const ActQ& a, float* out) {
-    alignas(64) float gu[2 * QFF];
-    const ActQ* ap[1] = {&a};
-    float* gp[1] = {gu};
-    gu_rows<1>(blob, ap, gp, 0, (int) (2 * QFF));
     alignas(64) float ff[QFF];
-    for (int r = 0; r < (int) QFF; ++r) {
-        const float g = gu[2 * r], u = gu[2 * r + 1];
-        ff[r] = g / (1.0f + expf(-g)) * u;
-    }
+    const ActQ* ap[1] = {&a};
+    float* fp[1] = {ff};
+    gu_swiglu_rows<1>(blob, ap, fp, 0, (int) QFF);
     ActQ a2;
     act_quant_q8_1_avx2(ff, (int) QFF, a2);
     const ActQ* a2p[1] = {&a2};
