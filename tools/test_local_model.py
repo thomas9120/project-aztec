@@ -24,7 +24,8 @@ import maya  # noqa: E402
 
 
 def write_min_gguf(path: Path, arch: str, *, kind: str | None = None, name: str | None = None,
-                   n_tensors: int = 1, block_count: int | None = None, expert_count: int | None = None) -> Path:
+                   n_tensors: int = 1, block_count: int | None = None, expert_count: int | None = None,
+                   embedding_length: int | None = None, tag: str | None = None) -> Path:
     """Write a minimal readable GGUF header (just enough for fast header inspection)."""
     def gstr(s: str) -> bytes:
         b = s.encode("utf-8")
@@ -36,8 +37,12 @@ def write_min_gguf(path: Path, arch: str, *, kind: str | None = None, name: str 
         kvs.append(gstr("general.type") + struct.pack("<I", 8) + gstr(kind))
     if name is not None:
         kvs.append(gstr("general.name") + struct.pack("<I", 8) + gstr(name))
+    if tag is not None:
+        kvs.append(gstr("general.tags") + struct.pack("<IIQ", 9, 8, 1) + gstr(tag))
     if block_count is not None:
         kvs.append(gstr(f"{arch}.block_count") + struct.pack("<II", 4, block_count))
+    if embedding_length is not None:
+        kvs.append(gstr(f"{arch}.embedding_length") + struct.pack("<II", 4, embedding_length))
     if expert_count is not None:
         kvs.append(gstr(f"{arch}.expert_count") + struct.pack("<II", 4, expert_count))
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -84,7 +89,8 @@ class DetectionTests(unittest.TestCase):
             ("glm53", "GLM-5.3-UD-IQ2_M.gguf", "glm-dsa", {}, "glm", "glm53"),
             ("ds4", "DeepSeek-V4.1-Flash-1017-Maya-XS-00001-of-00001.gguf", "deepseek41", {}, "deepseek", None),
             ("mm3", "MiniMax-M3.1-Flash-Maya-XS-IQ1_S-00001-of-00001.gguf", "minimax-m3", {}, "minimax", None),
-            ("qwen", "CYBER-FROST-3.8-PS.gguf", "qwen4exp", {}, "qwen", None),
+            ("qwen", "CYBER-FROST-3.8-PS.gguf", "qwen4exp",
+             {"block_count": 48, "embedding_length": 2560, "expert_count": 512}, "qwen", None),
             ("hy4", "Hy4-Flash-Maya-XS.gguf", "hy_v4_flash", {}, "hy4", None),
             ("ik2-mini", "Inkling-2-Mini-Maya-L-NVFP4.gguf", "inkling2",
              {"block_count": 24, "expert_count": 128}, "ik2", "mini"),
@@ -295,6 +301,37 @@ class MayaIntegrationTests(unittest.TestCase):
         self.assertEqual(fam, "glm")
         self.assertEqual(Path(a.gguf_dir), g.resolve())
         picker.assert_called_once()
+
+    def test_picker_explains_qwen4_35b_setup_is_unavailable(self):
+        folder = self.root / "picked"
+        shards = []
+        for quant in ("UD-Q6_K_XL", "UD-Q8_K_XL"):
+            shards.append(write_min_gguf(folder / f"{quant}-00001-of-00002.gguf", "qwen4exp",
+                                         tag="base_model", block_count=41, embedding_length=2048, expert_count=256))
+            shards.append(write_min_gguf(folder / f"{quant}-00002-of-00002.gguf", ""))
+
+        for target in [folder, *shards]:
+            with self.subTest(target=target.name):
+                menu = "Browse for a model folder..." if target == folder else "Browse for a .gguf file..."
+                messages = []
+
+                def fake_choose(title, intro, options, default, yes, *rest):
+                    if title == "Use a local model":
+                        label = "Back" if messages else menu
+                        return [o[0] for o in options].index(label)
+                    if title == "Local model unavailable":
+                        messages.extend(intro)
+                    return 0
+
+                with patch.object(maya, "choose", side_effect=fake_choose), \
+                        patch.object(maya, "local_search_dirs", return_value=[]), \
+                        patch.object(maya, "configs", return_value=[]), \
+                        patch.object(LM, "native_picker_available", return_value=True), \
+                        patch.object(LM, "pick_native_path", side_effect=[str(target)]):
+                    self.assertIsNone(maya.prompt_local_model(self._ns(), {}))
+                self.assertEqual(len(messages), 1)
+                self.assertIn("Qwen4-35B-A3B", messages[0])
+                self.assertIn("Automatic setup is unavailable", messages[0])
 
     def test_choose_model_glm53_local_row_opens_picker_instead_of_failing(self):
         g53 = write_min_gguf(self.root / "g53" / "GLM-5.3-Mine.gguf", "glm-dsa")

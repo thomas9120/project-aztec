@@ -2820,12 +2820,12 @@ def _pick_from_models(a, found: list[dict], heading: str, allow_back: bool = Fal
 
 
 def resolve_local_input(a, raw_path: str | Path, interactive: bool = False) -> dict | None:
-    """Inspect a user-supplied file or folder and return one validated local model dict (or None in interactive mode
-    after warning so the user can pick again)."""
+    """Inspect a file or folder and return a validated local model, or let the user pick again in interactive mode."""
     res = LM.inspect_path(raw_path, root=ROOT)
     if not res["ok"]:
         if interactive:
             warn(res["error"])
+            choose("Local model unavailable", [res["error"]], [("Choose another path", None, None)], 0, False)
             return None
         fail(res["error"], f"pass a .gguf file or a folder holding GGUF / EXL3 model files: {ME} <path>")
     picked = _pick_from_models(a, res["models"], "Which model?", allow_back=interactive)
