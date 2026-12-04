@@ -25,7 +25,7 @@ import maya  # noqa: E402
 
 def write_min_gguf(path: Path, arch: str, *, kind: str | None = None, name: str | None = None,
                    n_tensors: int = 1, block_count: int | None = None, expert_count: int | None = None,
-                   embedding_length: int | None = None, tag: str | None = None) -> Path:
+                   embedding_length: int | None = None, tag: str | None = None, tensor_name: str | None = None) -> Path:
     """Write a minimal readable GGUF header (just enough for fast header inspection)."""
     def gstr(s: str) -> bytes:
         b = s.encode("utf-8")
@@ -47,6 +47,8 @@ def write_min_gguf(path: Path, arch: str, *, kind: str | None = None, name: str 
         kvs.append(gstr(f"{arch}.expert_count") + struct.pack("<II", 4, expert_count))
     path.parent.mkdir(parents=True, exist_ok=True)
     header = struct.pack("<IIQQ", LM.GGUF_MAGIC, 3, n_tensors, len(kvs)) + b"".join(kvs)
+    if tensor_name:
+        header += gstr(tensor_name) + struct.pack("<IQIQ", 1, 1, 0, 0)   # one F32 element at data offset zero
     path.write_bytes(header + b"\x00" * 64)
     return path
 
@@ -302,7 +304,7 @@ class MayaIntegrationTests(unittest.TestCase):
         self.assertEqual(Path(a.gguf_dir), g.resolve())
         picker.assert_called_once()
 
-    def test_picker_explains_qwen4_35b_setup_is_unavailable(self):
+    def test_picker_offers_qwen4_35b_build_for_a_folder_or_either_shard(self):
         folder = self.root / "picked"
         shards = []
         for quant in ("UD-Q6_K_XL", "UD-Q8_K_XL"):
@@ -313,14 +315,16 @@ class MayaIntegrationTests(unittest.TestCase):
         for target in [folder, *shards]:
             with self.subTest(target=target.name):
                 menu = "Browse for a model folder..." if target == folder else "Browse for a .gguf file..."
-                messages = []
+                offers = []
 
                 def fake_choose(title, intro, options, default, yes, *rest):
                     if title == "Use a local model":
-                        label = "Back" if messages else menu
+                        label = "Back" if offers else menu
                         return [o[0] for o in options].index(label)
+                    if title == "Qwen4-35B-A3B setup":
+                        offers.extend(o[0] for o in options)
                     if title == "Local model unavailable":
-                        messages.extend(intro)
+                        self.fail(intro[0])
                     return 0
 
                 with patch.object(maya, "choose", side_effect=fake_choose), \
@@ -328,10 +332,47 @@ class MayaIntegrationTests(unittest.TestCase):
                         patch.object(maya, "configs", return_value=[]), \
                         patch.object(LM, "native_picker_available", return_value=True), \
                         patch.object(LM, "pick_native_path", side_effect=[str(target)]):
-                    self.assertIsNone(maya.prompt_local_model(self._ns(), {}))
-                self.assertEqual(len(messages), 1)
-                self.assertIn("Qwen4-35B-A3B", messages[0])
-                self.assertIn("Automatic setup is unavailable", messages[0])
+                    picked = maya.prompt_local_model(self._ns(), {})
+                self.assertIn("Build engine and continue", offers)
+                self.assertIsNotNone(picked)
+                self.assertEqual(picked["sub"], "35b")
+                first = shards[0] if target == folder else shards[shards.index(target) // 2 * 2]
+                self.assertEqual(picked["first_file"], first)
+
+    def test_qwen4_setup_uses_selected_shards_and_variant_engine(self):
+        folder = self.root / "picked"
+        first = write_min_gguf(folder / "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf", "qwen4exp",
+                               n_tensors=0, block_count=41, embedding_length=2048, expert_count=256)
+        ple = write_min_gguf(folder / "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf", "",
+                             tensor_name="per_layer_token_embd.weight")
+        a = self._ns(local=str(ple), backend="hip", yes=True, context=8192, rebuild=False, repack=False,
+                     port=None, env=[], host=None, api_key=None)
+        pack, llama = folder / "pack", self.root / "llama"
+        pc = {"backend": "hip", "gpus": [{"index": 0}]}
+
+        with patch.object(maya, "ROOT", self.root), \
+                patch.object(maya, "BUILD", self.root / "build-hip"), \
+                patch.object(maya, "check_pc", return_value=pc), \
+                patch.object(maya, "tools_step", return_value=llama), \
+                patch.object(maya, "build_step", return_value={}) as build, \
+                patch.object(maya, "qwen4_pack_step", return_value=pack) as build_pack, \
+                patch.object(maya, "write_run_script", return_value=self.root / "run.bat"):
+            path = maya.set_up(a, {})
+            cfg = maya.read_json(path)
+            self.assertEqual(Path(cfg["exe"]), maya.qwen4_build_dir() / maya.EXE.name)
+        build.assert_called_once_with(a, pc, llama, qwen4=True)
+        build_pack.assert_called_once_with(a, [first, ple], llama)
+        self.assertEqual(cfg["model_name"], "qwen4-35b-a3b")
+        self.assertEqual(maya.Q.config_label(cfg), "Qwen4-35B-A3B" + maya.Q.SEP + "UD-Q6_K_XL")
+        args = cfg["args"]
+        self.assertEqual(args[args.index("--native") + 1], str(first))
+        self.assertEqual(args[args.index("--ple-gguf") + 1], str(ple))
+        self.assertEqual(args[args.index("--native-dense-gguf") + 1], str(pack / maya.QWEN4_DENSE))
+        self.assertEqual(args[args.index("--expert-profile") + 1], str(pack / "expert-profile.bin"))
+        self.assertEqual(args[args.index("--spec") + 1], "2")
+        self.assertEqual(args[args.index("--suffix-draft") + 1], "0")
+        self.assertNotIn("--mtp", args)
+        self.assertEqual(LM.match_existing_config(a.qwen4_local, [path]), path)
 
     def test_choose_model_glm53_local_row_opens_picker_instead_of_failing(self):
         g53 = write_min_gguf(self.root / "g53" / "GLM-5.3-Mine.gguf", "glm-dsa")

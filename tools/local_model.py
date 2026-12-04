@@ -378,7 +378,7 @@ def _display_quant(family: str, fmt: str, first: Path | None, folder: Path, quan
         stem = SHARD_RE.sub("", first.name)
         stem = stem[:-5] if stem.lower().endswith(".gguf") else stem
         # Trim redundant family prefix for cleaner display
-        for prefix in ("GLM-5.3-Flash-", "GLM-5.3-", "DeepSeek-V4.1-Flash-1017-", "MiniMax-M3.1-Flash-",
+        for prefix in ("GLM-5.3-Flash-", "GLM-5.3-", "DeepSeek-V4.1-Flash-1017-", "MiniMax-M3.1-Flash-", "Qwen4-35B-A3B-",
                        "Hy4-Flash-", "Ling-3.2-air-", "Inkling-2-Small-", "Inkling-2-Mini-"):
             if stem.lower().startswith(prefix.lower()) and len(stem) > len(prefix):
                 return stem[len(prefix):]
@@ -465,14 +465,6 @@ def _inspect_gguf_file(file_path: Path, root: Path = ROOT, multi_in_dir: bool = 
             first = cand
             info = read_gguf_info(first) or info
     arch = info["arch"]
-    # Qwen4-35B-A3B shares qwen4exp with Flash Next. The GGUF can list 40 main blocks plus one drafting block.
-    if (arch == "qwen4exp" and info["block_count"] in (40, 41)
-            and info["embedding_length"] == 2048 and info["expert_count"] == 256):
-        return {
-            "unsupported": True,
-            "reason": "Detected Qwen4-35B-A3B. Automatic setup is unavailable for this model. "
-                      "It requires a separate Qwen4-35B-A3B engine build and model pack.",
-        }
     mapped = GGUF_ARCH_MAP.get(arch)
     if mapped is None:
         return {
@@ -480,6 +472,10 @@ def _inspect_gguf_file(file_path: Path, root: Path = ROOT, multi_in_dir: bool = 
             "reason": f"{file_path.name} has GGUF architecture {arch or '(unknown)'!r}, which Project Maya does not run",
         }
     family, label, sub = mapped
+    # Qwen4-35B-A3B shares qwen4exp with Flash Next but needs its own compiled geometry.
+    if (arch == "qwen4exp" and info["block_count"] in (40, 41)
+            and info["embedding_length"] == 2048 and info["expert_count"] == 256):
+        label, sub = "Qwen4-35B-A3B", "35b"
     present, total, missing = _shard_group(first)
     # Inkling 2: distinguish Mini (24 layers, 128 experts) vs Small (48 layers, 384 experts)
     if family == "ik2":
@@ -497,7 +493,8 @@ def _inspect_gguf_file(file_path: Path, root: Path = ROOT, multi_in_dir: bool = 
             size_bytes += sz
         except OSError:
             pass
-    quant = _manifest_match_quant(family, "gguf", first.parent, set(file_sizes), file_sizes, root=root)
+    quant = None if family == "qwen" and sub == "35b" else _manifest_match_quant(
+        family, "gguf", first.parent, set(file_sizes), file_sizes, root=root)
     dquant = _display_quant(family, "gguf", first, first.parent, quant)
     target_path = first if multi_in_dir else first.parent
     return _make_entry(
@@ -657,7 +654,7 @@ def _config_target_dirs(cfg_path: Path) -> set[str]:
             except OSError:
                 pass
     args = [str(x) for x in (cfg.get("args") or [])]
-    for flag in ("--glm-pack", "--pack", "--model", "--gguf", "-m"):
+    for flag in ("--glm-pack", "--pack", "--model", "--gguf", "--native", "-m"):
         if flag in args[:-1]:
             val = Path(args[args.index(flag) + 1])
             try:
@@ -678,7 +675,7 @@ def match_existing_config(model: dict, config_paths: list[Path]) -> Path | None:
         if m_first and m_first in targets:
             return cp
         # If multiple models live in the same folder, only match by exact file; otherwise folder match is enough
-        if model["path"] == model["dir"] and m_dir in targets:
+        if (model["family"], model.get("sub")) != ("qwen", "35b") and model["path"] == model["dir"] and m_dir in targets:
             return cp
     return None
 

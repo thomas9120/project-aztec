@@ -759,6 +759,9 @@ QWEN = "CYBER-FROST-3.8-PS"                        # (its id: the folder, the in
 QWEN_SHOWN = Q.SHOWN["qwen"]                       # (its name on screen: "Qwen-3.8-Flash-Next (CYBER-FROST)")
 QWEN_MANIFEST = ROOT / "tools" / "qwen" / "download.json"
 QWEN_PACK_TOOLS = ("tools/iq_pack.py", "tools/strata_tokenizer.py", "tools/mtp_from_gguf.py", "tools/mtp_rt.py")
+QWEN4_PACK_TOOLS = ("tools/iq_pack.py", "tools/strata_tokenizer.py", "tools/gguf_reader.py",
+                    "tools/qwen4_native_dense.py", "tools/qwen4_native_rows.py", "tools/make_profile.py")
+QWEN4_DENSE = "native-dense.gguf"
 QWEN_MODEL_NAME = "cyber-frost-3.8-ps"
 QWEN_SAMPLING, QWEN_EFFORT = Q.MODEL_DEFAULTS["qwen"]   # (its card's; its template's default level: Qwen's "xhigh")
 QWEN_CONTEXTS = [32768, 65536, 131072, 262144]     # (the model's native reach: 256K)
@@ -2786,7 +2789,9 @@ def apply_local_model(a, info: dict) -> str:
         a.model = QWEN
         a.model_dir = str(info["dir"])
         a.gguf_dir = None
-        if quant and not getattr(a, "qwen_quant", None):
+        if sub == "35b":
+            a.qwen4_local = info
+        elif quant and not getattr(a, "qwen_quant", None):
             a.qwen_quant = quant
     elif fam == "ik2":
         a.model = IK2
@@ -2896,8 +2901,8 @@ def prompt_local_model(a, prev: dict, expected_family: str | None = None,
                 warn(f"{payload['summary']} is missing shard(s): {miss}")
                 continue
             ok(f"selected local model: {payload['summary']} in {payload['dir']}")
-            return payload
-        if kind in ("browse_folder", "browse_file"):
+            info = payload
+        elif kind in ("browse_folder", "browse_file"):
             mode = "file" if kind == "browse_file" else "folder"
             say(f"  Opening {'file' if mode == 'file' else 'folder'} picker ...")
             chosen_path = LM.pick_native_path(mode, initial_dir=initial_dir)
@@ -2921,6 +2926,12 @@ def prompt_local_model(a, prev: dict, expected_family: str | None = None,
             warn(f"that folder holds {info['summary']} (not {expected_part or expected_family}) — pick \"Use a local "
                  "model\" from the main Model menu to set it up")
             continue
+        if (info["family"], info.get("sub")) == ("qwen", "35b"):
+            if choose("Qwen4-35B-A3B setup", [info["summary"], "This model needs its own engine and model pack."],
+                      [("Build engine and continue", None, "Build or reuse the Qwen4-35B-A3B engine and prepare "
+                        "the pack from the GGUF files on this PC."), ("Back", None, "Choose another local model.")],
+                      0, False) == 1:
+                continue
         return info
 
 
@@ -3724,10 +3735,14 @@ def tools_step(a, packages=PY_PACKAGES) -> Path:
 
 
 # ------------------------------------------------------------------------------------------------ 4. the engine
-def cached_generator():
+def qwen4_build_dir() -> Path:
+    return BUILD / "qwen4-35b"
+
+
+def cached_generator(build_dir: Path | None = None):
     """The CMake generator build/ was configured with before (another one cannot be used there), or None."""
-    m = re.search(r"^CMAKE_GENERATOR:INTERNAL=(.*)$", (BUILD / "CMakeCache.txt").read_text(errors="replace"), re.M) \
-        if (BUILD / "CMakeCache.txt").exists() else None
+    cache = (build_dir or BUILD) / "CMakeCache.txt"
+    m = re.search(r"^CMAKE_GENERATOR:INTERNAL=(.*)$", cache.read_text(errors="replace"), re.M) if cache.exists() else None
     return m.group(1).strip() if m else None
 
 
@@ -3748,7 +3763,7 @@ def toolkit_root_defs(nvcc) -> list:
 
 
 def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, soft=False,
-                   target: str = "maya", also=()) -> dict | None:
+                   target: str = "maya", also=(), qwen4: bool = False) -> dict | None:
     """cmake configure + build of the `maya` target (DeepSeek: `maya-ds4`) in build/ - and of the targets in `also`
     (--rebuild: every engine the PC uses) in the same build; the exact commands are printed as they run.  soft: an
     update's rebuild (refresh_engine) - a failure stops with the reason and says that the engine from before is not
@@ -3774,16 +3789,20 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     cmake = pick_cmake()
     if cmake is None:
         return stop(f"looking for CMake 3.24+ (pip installs one into .venv: run {ME} --setup)")
-    gen = cached_generator()
+    build_dir = qwen4_build_dir() if qwen4 else BUILD
+    stamp = build_dir / STAMP.name if qwen4 else STAMP
+    gen = cached_generator(build_dir) if qwen4 else cached_generator()
     ninja = venv_tool("ninja") or shutil.which("ninja")
     conf = [cmake]
     if ninja and gen in (None, "Ninja"):
         conf += ["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}"]
     cuda_archs = arch_setting(archs)
-    conf += ["-S", str(ROOT), "-B", str(BUILD), "-DCMAKE_BUILD_TYPE=Release",
+    conf += ["-S", str(ROOT), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release",
              "-DMAYA_ENABLE_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={cuda_archs}",
              "-DMAYA_NATIVE_EXPERTS=ON", "-DMAYA_BUILD_TESTS=OFF",
              f"-DCMAKE_CUDA_COMPILER={nvcc}", *toolkit_root_defs(nvcc), f"-DMAYA_GGML_DIR={llama}"]
+    if qwen4:
+        conf.append("-DMAYA_QWEN_VARIANT_35B=ON")
     if S.ARM and S.arm_cpu_arch():
         conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
     if host_compiler:
@@ -3793,21 +3812,22 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     # nvcc takes 2-4 GB per job on the big kernels: half the threads, and no more jobs than RAM / 4 GB
     jobs = max(2, min((os.cpu_count() or 4) // 2, int(mem_gb()[0] // 4) or 2))
     targets = [target] + [t for t in also if t != target]
-    build = [cmake, "--build", str(BUILD), "--target", *targets, "-j", str(jobs)]
+    build = [cmake, "--build", str(build_dir), "--target", *targets, "-j", str(jobs)]
     say("  Compiling the engine" + ("s " + ", ".join(targets) if len(targets) > 1 else "") + " for " +
         ", ".join(f"sm_{x}" for x in archs) + " (a few minutes) ...")
-    stopped = cmake_steps(conf, build, env, "build-maya.bat", nvcc=nvcc)
+    output = {"log": "build-qwen4.log"} if qwen4 else {}
+    stopped = cmake_steps(conf, build, env, "build-maya-qwen4.bat" if qwen4 else "build-maya.bat", nvcc=nvcc, **output)
     if stopped:
         return stop(stopped)
     # the targets compiled from this source for these GPUs (a GLM-5.3-Flash and a DeepSeek setup share build/)
-    old = read_json(STAMP)
+    old = read_json(stamp)
     same = old.get("src") == src and old.get("archs") == archs and old.get("nvcc") == nvcc
     meta = {"src": src, "archs": archs, "gpu_ids": list(gpu_ids), "nvcc": nvcc, "host_compiler": host_compiler,
             "llama": str(llama), "lib_dirs": cuda_lib_dirs(nvcc), "date": time.strftime("%Y-%m-%d %H:%M"),
             "targets": sorted(set(targets) | (set(old.get("targets") or ["maya"]) if same else set()))}
-    STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    stamp.write_text(json.dumps(meta, indent=1), encoding="utf-8")
     ok(("engines compiled: " if len(targets) > 1 else "engine compiled: ") +
-       ", ".join(str(exe_for_target(t)) for t in targets))
+       ", ".join(str(build_dir / exe_for_target(t).name if qwen4 else exe_for_target(t)) for t in targets))
     return meta
 
 
@@ -4029,7 +4049,8 @@ def copy_hip_dlls(bindir: Path, dest: Path) -> None:
                 warn(f"could not copy {dll.name} next to {dest} ({e})")
 
 
-def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str = "maya", also=()) -> dict | None:
+def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str = "maya", also=(),
+                       qwen4: bool = False) -> dict | None:
     """The HIP build of `target` - and of the targets in `also` (--rebuild: every engine the PC uses) - in build-hip/,
     for this setup's AMD GPUs and those every installed model of build-hip/ runs on (hip_archs_in_use: one binary
     each for all of them, as the CUDA build); where this ROCm cannot compile for one of the others, this model's."""
@@ -4037,8 +4058,11 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
     if not cmake:
         fail("CMake 3.24 or newer is needed")
     root, clang, bindir, env = hip_toolchain(pc)
+    build_dir = qwen4_build_dir() if qwen4 else BUILD
+    stamp = build_dir / STAMP.name if qwen4 else STAMP
     own = sorted(str(x) for x in pc["archs"])
-    archs = hip_archs_in_use(own, pc.get("amd_found"))
+    variant = {"qwen4": True} if qwen4 else {}
+    archs = hip_archs_in_use(own, pc.get("amd_found"), **variant)
     if archs != own and not hip_builds(root, env, clang, archs):
         warn("another installed model runs on " + ", ".join(x for x in archs if x not in own) + f", which the ROCm in "
              f"{root} does not compile for: the engine is compiled for this model's GPUs only")
@@ -4061,12 +4085,14 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
                  "-DMAYA_PORTABLE=ON"]
         if " " not in str(root) + str(bitcode):        # (with a space in them, clang takes HIP_PATH and the above)
             conf.append(f"-DCMAKE_HIP_FLAGS=--rocm-path={root.as_posix()} --rocm-device-lib-path={bitcode.as_posix()}")
-    conf += ["-S", str(ROOT), "-B", str(BUILD), "-DCMAKE_BUILD_TYPE=Release",
+    conf += ["-S", str(ROOT), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release",
              "-DMAYA_ENABLE_HIP=ON", "-DMAYA_ENABLE_CUDA=OFF", "-DMAYA_PREFILL_MMQ=ON",
              "-DMAYA_NATIVE_EXPERTS=ON", "-DMAYA_BUILD_TESTS=OFF",
              f"-DCMAKE_HIP_ARCHITECTURES={';'.join(pc['archs'])}",
              f"-DCMAKE_HIP_COMPILER={clang.as_posix()}", f"-DCMAKE_PREFIX_PATH={root.as_posix()}",
              f"-DMAYA_GGML_DIR={llama.as_posix()}"]
+    if qwen4:
+        conf.append("-DMAYA_QWEN_VARIANT_35B=ON")
     if not WIN and root == Path("/usr"):   # a distribution's ROCm: CMake's HIP check looks for hip-lang under this root
         conf.append(f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}")
     jobs = max(1, min(4, (os.cpu_count() or 4) // 2))
@@ -4074,30 +4100,32 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
     say("  Compiling Maya" + (" (" + ", ".join(targets) + ")" if len(targets) > 1 else "") + " for AMD " +
         ", ".join(pc["archs"]) + " ...")
     vcvars = S.find_vcvars(cuda=False) if WIN else None
-    if cmake_steps(conf, [cmake, "--build", str(BUILD), "--target", *targets, "-j", str(jobs)], env,
-                   "build-maya-hip.bat", vcvars=vcvars):
+    bat_name = "build-maya-qwen4-hip.bat" if qwen4 else "build-maya-hip.bat"
+    output = {"log": "build-qwen4-hip.log"} if qwen4 else {}
+    if cmake_steps(conf, [cmake, "--build", str(build_dir), "--target", *targets, "-j", str(jobs)], env,
+                   bat_name, vcvars=vcvars, **output):
         if soft:
             # (not the engine compiled before: it is from the older source, and this version's server and config
             #  start it with settings it may not know or silently ignore - #805's start failed that way)
             fail("Maya's AMD engine changed with this update, and compiling it failed: the engine from before does "
                  "not match this version, so it is not started",
                  "the compiler's reason is above - fix it, then start Maya again (it compiles again)" +
-                 ("; build-maya-hip.bat > build-hip.txt 2>&1 runs the same build alone and keeps its output"
+                 (f"; {bat_name} > build-hip.txt 2>&1 runs the same build alone and keeps its output"
                   if WIN else "") +
                  (" - " + VS2026_HIP_HINT if vs_2026(vcvars) else ""))
         fail("the HIP engine build failed", "see the compiler output above" +
              (" - " + VS2026_HIP_HINT if vs_2026(vcvars) else ""))
     if WIN:
-        copy_hip_dlls(bindir, EXE.parent)              # (lib_dirs keeps the libraries)
-    old = read_json(STAMP)   # (the targets compiled from this source: a GLM-5.3-Flash and a DeepSeek setup share it)
+        copy_hip_dlls(bindir, build_dir if qwen4 else EXE.parent)    # (lib_dirs keeps the libraries)
+    old = read_json(stamp)   # (the targets compiled from this source: a GLM-5.3-Flash and a DeepSeek setup share it)
     same = old.get("backend") == "hip" and old.get("src") == src and old.get("archs") == pc["archs"]
     meta = {"backend": "hip", "src": src, "archs": pc["archs"], "rocm": str(root),
             "gpu_ids": [g["index"] for g in pc["gpus"]], "llama": str(llama),
             "lib_dirs": [str(bindir if WIN else root / "lib")], "date": time.strftime("%Y-%m-%d %H:%M"),
             "targets": sorted(set(targets) | (set(old.get("targets") or ["maya"]) if same else set()))}
-    STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    stamp.write_text(json.dumps(meta, indent=1), encoding="utf-8")
     ok(("engines compiled: " if len(targets) > 1 else "engine compiled: ") +
-       ", ".join(str(exe_for_target(t)) for t in targets))
+       ", ".join(str(build_dir / exe_for_target(t).name if qwen4 else exe_for_target(t)) for t in targets))
     return meta
 
 
@@ -4135,12 +4163,14 @@ def compile_engine_metal(llama: Path, src: str, soft=False) -> dict | None:
 ENGINE_TARGETS = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-ik2", "maya-ling")
 
 
-def target_of_exe(exe) -> str | None:
+def target_of_exe(exe, qwen4: bool = False) -> str | None:
     """The build target whose binary in this build folder `exe` is (maya, maya-ds4, maya-mm3, maya-hy4), or None (an
     engine of another backend's folder, or of none)."""
     if not exe:
         return None
     p = Path(str(exe)).expanduser().resolve()
+    if qwen4:
+        return "maya" if p == (qwen4_build_dir() / EXE.name).resolve() else None
     return next((t for t in ENGINE_TARGETS if p == exe_for_target(t).resolve()), None)
 
 
@@ -4166,13 +4196,13 @@ def config_gpu_archs(cfg: dict, found: list | None = None) -> set:
     return {cards[i] for i in ids if isinstance(i, int) and i in cards and cards[i] >= MIN_CC}
 
 
-def archs_in_use(archs) -> list:
+def archs_in_use(archs, qwen4: bool = False) -> list:
     """The CUDA archs build/ is compiled for: `archs` (the GPUs chosen now) and those of the cards every installed
     config of this build folder runs on - the engines share one CMake cache, so a setup (or --rebuild) for one model
     on one card would otherwise compile the next engine without another model's cards (an RTX 5090 + 4070 SUPER: GLM
     on the 5090, Hy4-Flash on both)."""
     want = {int(x) for x in archs}
-    cfgs = [c for c in map(read_json, configs()) if target_of_exe(c.get("exe"))]
+    cfgs = [c for c in map(read_json, configs()) if target_of_exe(c.get("exe"), qwen4)]
     if cfgs:
         try:
             found = S.gpus() or []
@@ -4192,14 +4222,14 @@ def config_amd_archs(cfg: dict, found: list) -> set:
     return {cards[i] for i in ids if isinstance(i, int) and i in cards}
 
 
-def hip_archs_in_use(archs, found: list | None = None) -> list:
+def hip_archs_in_use(archs, found: list | None = None, qwen4: bool = False) -> list:
     """The AMD archs build-hip/ is compiled for: `archs` (the GPUs chosen now) and those of the GPUs every installed
     config of this build folder runs on - the engines share one CMake cache and one binary each, so a setup (or
     --rebuild, or a start's update build) for one model on one GPU would otherwise compile the next engine without
     another model's GPUs (an RX 7900 XTX + RX 9070 XT: GLM on the 7900, Hy4-Flash on both) - as archs_in_use does
     for CUDA.  found: the PC's AMD GPUs (check_hip_pc's "amd_found"; None: read now)."""
     want = {str(x) for x in archs}
-    cfgs = [c for c in map(read_json, configs()) if target_of_exe(c.get("exe"))]
+    cfgs = [c for c in map(read_json, configs()) if target_of_exe(c.get("exe"), qwen4)]
     if cfgs:
         if found is None:
             try:
@@ -4230,18 +4260,19 @@ def nvcc_builds(nvcc, archs) -> bool:
     return v >= lo and (hi is None or v < hi)
 
 
-def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
+def build_step(a, pc, llama: Path, target: str = "maya", qwen4: bool = False) -> dict:
     step(4, "the engine")
     src = S.source_hash(S.ENGINE_SOURCES)              # src/, include/, third_party/ggml, CMakeLists.txt
-    meta = read_json(STAMP)
-    exe = exe_for_target(target)
+    variant = {"qwen4": True} if qwen4 else {}
+    meta = read_json(qwen4_build_dir() / STAMP.name if qwen4 else STAMP)
+    exe = qwen4_build_dir() / EXE.name if qwen4 else exe_for_target(target)
     if pc.get("backend") == "metal":
         if exe.exists() and not a.rebuild and meta.get("backend") == "metal" and meta.get("src") == src:
             ok(f"Metal engine already compiled: {exe}")
             return meta
         return compile_engine_metal(llama, src)
     # --rebuild: every engine this PC uses, with the same compiler and GPUs (not only this model's - #1066)
-    every = engines_in_use(target) if a.rebuild else [target]
+    every = engines_in_use(target) if a.rebuild and not qwen4 else [target]
     if len(every) > 1:
         say("  --rebuild: compiling every engine this PC uses (" + ", ".join(every) + "), not only this model's")
     if pc.get("backend") == "intel":
@@ -4257,13 +4288,13 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
     if pc.get("backend") == "hip":
         # (compiled for this model's GPUs and the other installed models' already: nothing to do - hip_archs_in_use)
         if (exe.exists() and not a.rebuild and meta.get("backend") == "hip" and meta.get("src") == src
-                and set(hip_archs_in_use(pc["archs"], pc.get("amd_found"))) <= set(meta.get("archs") or [])
+                and set(hip_archs_in_use(pc["archs"], pc.get("amd_found"), **variant)) <= set(meta.get("archs") or [])
                 and meta.get("rocm") == pc["rocm"]
                 and target in (meta.get("targets") or ["maya"])):
             ok(f"HIP engine already compiled: {exe}")
             return meta
-        return compile_engine_hip(pc, llama, src, target=target, also=every[1:])
-    archs = archs_in_use(pc["archs"])                  # (the other installed models' cards too)
+        return compile_engine_hip(pc, llama, src, target=target, also=every[1:], **variant)
+    archs = archs_in_use(pc["archs"], **variant)        # (the other installed models' cards too)
     if (exe.exists() and not a.rebuild and meta.get("src") == src and set(archs) <= set(meta.get("archs", []))
             and target in (meta.get("targets") or ["maya"])
             and (not a.nvcc or a.nvcc == meta.get("nvcc"))
@@ -4283,7 +4314,7 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
            " (the GPUs another installed model runs on)")
     pc["nvcc"] = nvcc or pc["nvcc"]
     return compile_engine(archs, [g["index"] for g in pc["gpus"]], pc["nvcc"], hc, llama, src, target=target,
-                          also=every[1:])
+                          also=every[1:], **variant)
 
 
 def mixed_builds(a, pc, llama: Path, target: str, quiet: bool = False) -> None:
@@ -4365,13 +4396,12 @@ def refresh_engine(cfg: dict) -> None:
     """At a start: the engine's source changed since it was compiled (a git pull) - compile what changed.  Also when
     the stamp has this source but not this target: another model's start compiled only its own engine after the pull
     (the targets share one stamp), so this one is still the old build."""
-    meta = read_json(STAMP)
     exe = Path(cfg["exe"]).resolve()
-    target = "maya-ds4" if exe == DS4_EXE.resolve() else "maya-mm3" if exe == MM3_EXE.resolve() else \
-        "maya-hy4" if exe == HY4_EXE.resolve() else "maya-ik2" if exe == IK2_EXE.resolve() else \
-        "maya-ling" if exe == LING_EXE.resolve() else "maya"
-    if not meta or exe not in (EXE.resolve(), DS4_EXE.resolve(), MM3_EXE.resolve(), HY4_EXE.resolve(),
-                               IK2_EXE.resolve(), LING_EXE.resolve()):
+    qwen4 = target_of_exe(exe, qwen4=True) is not None
+    variant = {"qwen4": True} if qwen4 else {}
+    target = target_of_exe(exe, **variant)
+    meta = read_json(qwen4_build_dir() / STAMP.name if qwen4 else STAMP)
+    if not meta or target is None:
         return
     src = S.source_hash(S.ENGINE_SOURCES)
     if meta.get("src") == src and target in (meta.get("targets") or ["maya"]):
@@ -4389,7 +4419,7 @@ def refresh_engine(cfg: dict) -> None:
               "gpus": [{"index": i} for i in cfg.get("gpu", [0])]}
         if WIN and meta.get("lib_dirs"):
             pc["rocm_bin"] = meta["lib_dirs"][0]
-        compile_engine_hip(pc, llama, src, soft=True, target=target)
+        compile_engine_hip(pc, llama, src, soft=True, target=target, **variant)
         return
     if cfg.get("backend") == "intel":
         one = S.find_oneapi()
@@ -4423,7 +4453,7 @@ def refresh_engine(cfg: dict) -> None:
     archs, extra = meta["archs"], config_gpu_archs(cfg) - {int(x) for x in meta["archs"]}
     if extra and nvcc_builds(nvcc, sorted({int(x) for x in meta["archs"]} | extra)):
         archs = sorted({int(x) for x in meta["archs"]} | extra)
-    compile_engine(archs, gpu_ids, nvcc, meta.get("host_compiler"), llama, src, soft=True, target=target)
+    compile_engine(archs, gpu_ids, nvcc, meta.get("host_compiler"), llama, src, soft=True, target=target, **variant)
 
 
 # ------------------------------------------------------------------------------------------------ 5. the model
@@ -8030,6 +8060,14 @@ def missing_start_file(cfg: dict, model: Path | None) -> str | None:
         for shard in shard_set(model):
             if not shard.exists():
                 return f"the model's file {shard.name} is missing ({shard.parent})"
+    if (cfg.get("installer") or {}).get("qwen_variant") == "35b":
+        args = cfg.get("args") or []
+        if "--native" not in args[:-1]:
+            return "the model's GGUF path is missing from the configuration"
+        first = Path(args[args.index("--native") + 1])
+        for path in [*shard_set(first), model / QWEN4_DENSE, model / "expert-profile.bin"]:
+            if not path.is_file():
+                return f"the model's file {path.name} is missing ({path.parent})"
     return None
 
 
@@ -9026,7 +9064,8 @@ def _set_up(a, prev: dict) -> Path | None:
             fail(f"drafting is not on Intel GPUs yet: {INTEL_GLM_SHOWN} decodes without a drafter there",
                  "remove --draft")
         a.intel_glm_test = True                        # (this run's first start asks the test question)
-    S.model_named(FAMILY_TITLE.get(family, Q.MODEL.get(family, family)))
+    local_qwen4 = getattr(a, "qwen4_local", None)
+    S.model_named(local_qwen4["label"] if local_qwen4 else FAMILY_TITLE.get(family, Q.MODEL.get(family, family)))
     check_parallel(a, family)
     if config_family(prev) != family:
         prev = next((c for c in map(read_json, configs()) if config_family(c) == family and
@@ -9036,6 +9075,8 @@ def _set_up(a, prev: dict) -> Path | None:
     if family == "minimax":
         return set_up_mm3(a, prev)
     if family == "qwen":
+        if local_qwen4:
+            return set_up_qwen4(a, local_qwen4)
         return set_up_qwen(a, prev)
     if family == "hy4":
         return set_up_hy4(a, prev)
@@ -12773,8 +12814,66 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None =
     return pack
 
 
+def qwen4_config_path(first: Path, hip: bool) -> Path:
+    import hashlib
+    key = hashlib.sha256(os.fsencode(os.path.normcase(first))).hexdigest()[:12]
+    return ROOT / f"maya-qwen4-35b-{key}{'-hip' if hip else ''}.json"
+
+
+def qwen4_pack_step(a, files: list, llama: Path) -> Path:
+    import tempfile
+
+    step(6, "the Qwen4-35B-A3B model pack")
+    first = files[0]
+    pack = first.parent / f"pack-{first.stem}"
+    tools = S.source_hash(QWEN4_PACK_TOOLS)
+    required = PACK_FILES + (QWEN4_DENSE, "expert-profile.bin")
+    if (not a.repack and read_json(pack / PACK_SOURCES).get("tools") == tools
+            and all((pack / f).is_file() for f in required) and pack_stale(pack, files) is None):
+        ok(f"pack already built: {pack}")
+        return pack
+    if not os.access(first.parent, os.W_OK):
+        fail(f"{first.parent} is not writable: the pack is written next to the GGUF files")
+    env = dict(os.environ, MAYA_GGUF_PY=str(llama / "gguf-py"))
+    say("  Preparing the tensor index, tokenizer and native projection weights from the local GGUF shards ...")
+    with tempfile.TemporaryDirectory(prefix=".maya-qwen4-", dir=pack.parent) as tmp:
+        staged = Path(tmp) / "pack"
+        staged.mkdir()
+        stamp_pack(staged, files)
+        run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(first), "--out", str(staged),
+             "--compat-bf16"], env=env)
+        dense_cmd = [sys.executable, str(ROOT / "tools" / "qwen4_native_dense.py"),
+                     "--pack", str(staged), "--out", str(staged / QWEN4_DENSE)]
+        for shard in files:
+            dense_cmd += ["--model-gguf", str(shard)]
+        run(dense_cmd, env=env)
+        run([sys.executable, str(ROOT / "tools" / "qwen4_native_rows.py"), "--pack", str(staged)], env=env)
+        # Serve needs an expert-cache profile. Seed it evenly across the variant's 40 layers.
+        run([sys.executable, str(ROOT / "tools" / "make_profile.py"), "--no-base", "--n-layer", "40",
+             "--n-expert", "256", "--out", str(staged / "expert-profile.bin")])
+        for name in required:
+            if not (staged / name).is_file():
+                fail(f"the Qwen4 pack builder did not write {name}", "the reason is in the messages above")
+        if why := pack_stale(staged, files):
+            fail(why, "finish copying or downloading the model files, then run setup again")
+        sources = read_json(staged / PACK_SOURCES)
+        (staged / PACK_SOURCES).write_text(json.dumps({**sources, "tools": tools}, indent=1), encoding="utf-8")
+        previous = Path(tmp) / "previous"
+        if pack.exists():
+            pack.rename(previous)
+        try:
+            staged.rename(pack)
+        except OSError:
+            if previous.exists() and not pack.exists():
+                previous.rename(pack)
+            raise
+    ok(f"pack: {pack}")
+    return pack
+
+
 def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int, models: Path, d: Path,
-                      vision: dict | None = None, quant: str = "q5_k_m", ple: Path | None = None) -> Path:
+                      vision: dict | None = None, quant: str = "q5_k_m", ple: Path | None = None,
+                      local_qwen4: dict | None = None) -> Path:
     """maya-cyber-frost.json (maya-cyber-frost-hip.json on AMD; unsloth's UD-IQ2_XS: maya-qwen-ud-iq2_xs.json) and its
     start script.  A setup again keeps what the config before says that this one does not ask: its engine settings,
     where the server listens and its key; the model's own sampling and thinking level every setup.  ple: the shard
@@ -12782,33 +12881,47 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     step(8, "the configuration and the start script")
     port = a.port or 8080
     hip = pc.get("backend") == "hip"
-    cfg_path = ROOT / f"{Q.config_stem('qwen', quant)}{'-hip' if hip else ''}.json"
+    cfg_path = (qwen4_config_path(gguf, hip) if local_qwen4 else
+                ROOT / f"{Q.config_stem('qwen', quant)}{'-hip' if hip else ''}.json")
     old = read_json(cfg_path)
     profile = pack / "expert-profile.bin"
     # the Qwen path: the pack, the model file for its native weights and its n-gram table, decode windows of up to 4
     # tokens (prompt-lookup drafts; the MTP drafter where it measures faster - qwen_draft_calibration), prompts in
     # chunks sized from the expert cache it lends them, the expert cache sized from the free VRAM
-    args = ["--pack", str(pack), "--native", str(gguf), "--ple-gguf", str(ple or gguf), "--spec", "4", "--prefill",
+    # Serve needs a two-row verify buffer even when Qwen4 decodes one token at a time.
+    args = ["--pack", str(pack), "--native", str(gguf), "--ple-gguf", str(ple or gguf), "--spec",
+            "2" if local_qwen4 else "4", "--prefill",
             "auto", "--expert-cache", "auto", "--max-context", str(ctx), "--kv", QWEN_KV]
-    if quant == QWEN_UD:                               # (its n-gram table memory-mapped: the page cache, never loaded)
+    if local_qwen4:
+        args += ["--native-dense-gguf", str(pack / QWEN4_DENSE), "--suffix-draft", "0"]
+    if local_qwen4 or quant == QWEN_UD:                # (the n-gram table memory-mapped: the page cache, never loaded)
         args += ["--ple-io", "mmap"]
-    if profile.exists():
+    if local_qwen4 or profile.exists():
         args += ["--expert-profile", str(profile)]
-    # (the engine's server needs the MTP drafter loaded - the setup always builds it; drafting off is --mtp-max-t 1)
-    if (pack / "mtp" / "dense.txt").exists():
+    # Flash Next's setup always builds its MTP (drafting off is --mtp-max-t 1).
+    if not local_qwen4 and (pack / "mtp" / "dense.txt").exists():
         args += ["--mtp", str(pack / "mtp")]
     if vision:                                         # (pictures: GENI requests, each image's rows at its pad tokens)
         args.append("--vision")
-    kept = keep_args(old.get("args") or [], args, ("--mtp-max-t", "--kv", "--vram-reserve-mib", "--pool-workers",
-                                                   "--experts-from-gguf", "--ple-io"))
+    keep = (("--kv", "--vram-reserve-mib", "--pool-workers", "--ple-io") if local_qwen4 else
+            ("--mtp-max-t", "--kv", "--vram-reserve-mib", "--pool-workers", "--experts-from-gguf", "--ple-io"))
+    kept = keep_args(old.get("args") or [], args, keep)
     if getattr(a, "vram_reserve_mib", None) is not None:   # (#1026) given now: written, and a later setup keeps it
         put = set_vram_reserve(args, "qwen", a.vram_reserve_mib)
         ok(f"VRAM kept free beside the expert cache: {a.vram_reserve_mib} MiB ({put})")
     inst = {"family": "qwen", "quant": QWEN_UD_DIR if quant == QWEN_UD else QWEN, "qwen_quant": quant}
     sampling, effort = Q.model_defaults({"installer": inst})   # (the model's own, every setup: its card's)
-    cfg = {"exe": str(EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
+    exe = EXE
+    model_name = QWEN_UD_MODEL_NAME if quant == QWEN_UD else QWEN_MODEL_NAME
+    if local_qwen4:
+        exe = qwen4_build_dir() / EXE.name
+        model_name = "qwen4-35b-a3b"
+        display_quant = local_qwen4["display_quant"]
+        inst = {"family": "qwen", "qwen_variant": "35b", "quant": display_quant, "qwen_quant": display_quant}
+        sampling = gguf_sampling(gguf, sampling)
+    cfg = {"exe": str(exe), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            **({"backend": "hip"} if hip else {}),
-           "model_name": QWEN_UD_MODEL_NAME if quant == QWEN_UD else QWEN_MODEL_NAME,
+           "model_name": model_name,
            "gpu": [g["index"] for g in pc["gpus"]],
            "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port,
@@ -13042,6 +13155,40 @@ def set_up_qwen(a, prev: dict) -> Path | None:
                 S.UI.step(9, "speed calibration: the MTP drafter or none")
             qwen_draft_calibration(cfg_path)
     return cfg_path
+
+
+def set_up_qwen4(a, model: dict) -> Path:
+    """Build and configure the Qwen4-35B-A3B variant from the GGUF selected in setup."""
+    from gguf_reader import GGUFFile
+
+    first = model["first_file"]
+    files = shard_set(first)
+    for shard in files:
+        if why := incomplete(shard):
+            fail(f"{shard.name}: {why}", "finish copying or downloading the GGUF shards, then run setup again")
+    ple = next((p for p in files if any(t.name == "per_layer_token_embd.weight" for t in GGUFFile(p).tensors)), None)
+    if ple is None:
+        fail(f"{first.name}: the Qwen4 n-gram table is missing from the GGUF", "select a complete Qwen4-35B-A3B GGUF")
+    if a.backend not in ("cuda", "hip"):
+        fail("Qwen4-35B-A3B setup requires an NVIDIA or AMD GPU", "use --backend cuda or --backend hip")
+    old = read_json(qwen4_config_path(first, a.backend == "hip"))
+    a.gpus_before = old.get("gpu")
+    pc = check_pc(a, "qwen")
+    step(2, "your choices")
+    ok(f"model: {model['summary']}")
+    old_args = old.get("args") or []
+    prev_ctx = int(old_args[old_args.index("--max-context") + 1]) if "--max-context" in old_args[:-1] else None
+    ctx = choose_context(a, prev_ctx, [4096, 8192, 16384, *QWEN_CONTEXTS], 32768)
+    ok(f"context: {ctx} tokens")
+    llama = tools_step(a)
+    meta = build_step(a, pc, llama, qwen4=True)
+    step(5, "the local model files")
+    ok(f"{len(files)} GGUF file(s) in {first.parent}")
+    pack = qwen4_pack_step(a, files, llama)
+    step(7, "pictures")
+    ok("text only")
+    models = Path(a.models_dir).expanduser().resolve() if a.models_dir else ROOT.parent / "Maya-data" / "models"
+    return write_config_qwen(a, pc, meta, pack, first, ctx, models, first.parent, ple=ple, local_qwen4=model)
 
 
 # ------------------------------------------------------------------------------------------------ Inkling-2-Mini

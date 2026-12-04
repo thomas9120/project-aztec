@@ -436,6 +436,9 @@ def config_label(cfg: dict) -> str | None:
     None for a config the setup did not write."""
     if not isinstance(cfg.get("installer"), dict):
         return None
+    if cfg["installer"].get("qwen_variant") == "35b":
+        quant = tier_of(cfg)
+        return "Qwen4-35B-A3B" + (SEP + quant if quant else "")
     if is_glm53(cfg):
         what = glm53_quant(config_key(cfg))
         return _g53.LABEL + (SEP + what if what else "")
