@@ -612,12 +612,12 @@ void fix_iq1m_d(uint8_t* blk) {
 void test_decode() {
     const int types[] = {k::kNVFP4,    k::kQ8_0,    k::kQ5_K,     k::kQ6_K,    k::kIQ3_XXS, k::kIQ4_XS,
                          k::kQ4_K,     k::kIQ2_XXS, k::kIQ2_XS,   k::kIQ2_S,   k::kIQ3_S,   k::kIQ4_NL,
-                         k::kIQ1_S,    k::kIQ1_M,   k::kQ2_0,     k::kMXFP4};
+                         k::kIQ1_S,    k::kIQ1_M,   k::kQ2_0,     k::kMXFP4,   k::kQ5_1};
     const char* names[] = {"NVFP4", "Q8_0", "Q5_K", "Q6_K", "IQ3_XXS", "IQ4_XS", "Q4_K",  "IQ2_XXS",
-                           "IQ2_XS", "IQ2_S", "IQ3_S", "IQ4_NL", "IQ1_S", "IQ1_M", "Q2_0", "MXFP4"};
-    for (int ti = 0; ti < 16; ++ti) {
+                           "IQ2_XS", "IQ2_S", "IQ3_S", "IQ4_NL", "IQ1_S", "IQ1_M", "Q2_0", "MXFP4", "Q5_1"};
+    for (int ti = 0; ti < 17; ++ti) {
         const int type = types[ti], bv = k::block_values(type);
-        const RngHold hold(type == k::kQ2_0, type == k::kMXFP4);
+        const RngHold hold(type == k::kQ2_0, type == k::kQ5_1);
         const size_t bb = k::block_bytes(type), nblk = 777, n = nblk * bv;
         std::vector<uint8_t> raw(nblk * bb);
         for (auto& b : raw) b = (uint8_t) rng();
@@ -633,7 +633,7 @@ void test_decode() {
             if (type == k::kQ5_K) fix(0), fix(2);
             if (type == k::kQ6_K) fix(208);
         if (type == k::kIQ3_XXS || type == k::kIQ4_XS) fix(0);
-            if (type == k::kQ4_K) fix(0), fix(2);
+            if (type == k::kQ4_K || type == k::kQ5_1) fix(0), fix(2);
             if (type == k::kIQ2_XXS || type == k::kIQ2_XS || type == k::kIQ2_S || type == k::kIQ3_S ||
                 type == k::kIQ4_NL || type == k::kIQ1_S || type == k::kQ2_0)
                 fix(0);
@@ -687,7 +687,7 @@ std::vector<uint8_t> rand_blocks(int type, size_t n_values) {
         if (type == k::kQ5_K) fix(0), fix(2);
         if (type == k::kQ6_K) fix(208);
         if (type == k::kIQ3_XXS || type == k::kIQ4_XS) fix(0);
-        if (type == k::kQ4_K) fix(0), fix(2);
+        if (type == k::kQ4_K || type == k::kQ5_1) fix(0), fix(2);
         if (type == k::kIQ2_XXS || type == k::kIQ2_XS || type == k::kIQ2_S || type == k::kIQ3_S ||
             type == k::kIQ4_NL || type == k::kIQ1_S || type == k::kQ2_0)
             fix(0);
@@ -961,6 +961,23 @@ void ggml_mxfp4(const uint8_t* x, float* y, size_t k) {
         }
     }
 }
+void ggml_q5_1(const uint8_t* x, float* y, size_t k) {
+    for (size_t i = 0; i < k / 32; ++i) {
+        const uint8_t* blk = x + i * 24;
+        const float d = h2f_host((uint16_t) (blk[0] | (blk[1] << 8)));
+        const float m = h2f_host((uint16_t) (blk[2] | (blk[3] << 8)));
+        uint32_t qh;
+        std::memcpy(&qh, blk + 4, 4);
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t xh_0 = (uint8_t) (((qh >> (j + 0)) << 4) & 0x10);
+            const uint8_t xh_1 = (uint8_t) ((qh >> (j + 12)) & 0x10);
+            const int x0 = (blk[8 + j] & 0x0F) | xh_0;
+            const int x1 = (blk[8 + j] >> 4) | xh_1;
+            y[i * 32 + j] = x0 * d + m;
+            y[i * 32 + j + 16] = x1 * d + m;
+        }
+    }
+}
 void test_iq_ref() {
     struct Ref {
         int type;
@@ -972,9 +989,10 @@ void test_iq_ref() {
                         {k::kIQ2_XS, ggml_iq2_xs, "IQ2_XS"},   {k::kIQ2_S, ggml_iq2_s, "IQ2_S"},
                         {k::kIQ3_S, ggml_iq3_s, "IQ3_S"},     {k::kIQ4_NL, ggml_iq4_nl, "IQ4_NL"},
                         {k::kIQ1_S, ggml_iq1_s, "IQ1_S"},     {k::kIQ1_M, ggml_iq1_m, "IQ1_M"},
-                        {k::kQ2_0, ggml_q2_0, "Q2_0"},        {k::kMXFP4, ggml_mxfp4, "MXFP4"}};
+                        {k::kQ2_0, ggml_q2_0, "Q2_0"},        {k::kMXFP4, ggml_mxfp4, "MXFP4"},
+                        {k::kQ5_1, ggml_q5_1, "Q5_1"}};
     for (const Ref& r : refs) {
-        const RngHold hold(r.type == k::kQ2_0, r.type == k::kMXFP4);
+        const RngHold hold(r.type == k::kQ2_0, r.type == k::kQ5_1);
         const size_t n = 256 * 333;
         auto raw = rand_blocks(r.type, n);
         std::vector<float> want(n), got(n);
@@ -1011,9 +1029,11 @@ void test_experts_mv() {
                           {k::kIQ2_S, k::kIQ2_S, k::kQ2_0, "IQ2_S / Q2_0"},
                           {k::kIQ1_S, k::kIQ1_S, k::kQ2_0, "IQ1_S / Q2_0"},
                           {k::kIQ2_S, k::kIQ2_S, k::kMXFP4, "IQ2_S / MXFP4"},
-                          {k::kQ2_0, k::kMXFP4, k::kNVFP4, "Q2_0 / MXFP4 / NVFP4"}};
+                          {k::kQ2_0, k::kMXFP4, k::kNVFP4, "Q2_0 / MXFP4 / NVFP4"},
+                          {k::kNVFP4, k::kNVFP4, k::kQ5_1, "NVFP4 / Q5_1"},
+                          {k::kQ5_1, k::kQ5_1, k::kQ5_1, "Q5_1"}};
     for (const Case& cs : cases) {
-        const RngHold hold(cs.tg == k::kIQ2_S && cs.td == k::kQ2_0, cs.tg == k::kQ2_0);
+        const RngHold hold(cs.tg == k::kIQ2_S && cs.td == k::kQ2_0, cs.tg == k::kQ5_1 && cs.td == k::kQ5_1);
         const int E = 3;
         auto g = rand_blocks(cs.tg, (size_t) E * F * C), u = rand_blocks(cs.tu, (size_t) E * F * C),
              d = rand_blocks(cs.td, (size_t) E * C * F);
@@ -1096,11 +1116,13 @@ void test_experts_grouped() {
                             {k::kIQ2_S, k::kIQ3_S, k::kIQ4_NL},
                             {k::kQ4_K, k::kQ4_K, k::kNVFP4},
                             {k::kIQ2_XXS, k::kIQ2_XXS, k::kIQ1_S},
-                            {k::kIQ1_S, k::kIQ1_M, k::kIQ1_M}};
+                            {k::kIQ1_S, k::kIQ1_M, k::kIQ1_M},
+                            {k::kNVFP4, k::kNVFP4, k::kQ5_1}};
     const char* tnames[] = {"NVFP4", "Q5_K/Q6_K", "Q8_0", "Q8_0/NVFP4/Q6_K", "IQ3_XXS/NVFP4", "IQ4_XS/Q6_K",
                             "IQ2_XXS/IQ2_XS/NVFP4", "IQ2_S/IQ3_S/IQ4_NL", "Q4_K/NVFP4", "IQ2_XXS/IQ1_S",
-                            "IQ1_S/IQ1_M"};
-    for (int ti = 0; ti < 11; ++ti) {
+                            "IQ1_S/IQ1_M", "NVFP4/Q5_1"};
+    for (int ti = 0; ti < 12; ++ti) {
+        const RngHold hold(ti == 11, ti == 11);
         const auto& ty = types[ti];
         auto g = rand_blocks(ty[0], (size_t) E * F * C), u = rand_blocks(ty[1], (size_t) E * F * C),
              d = rand_blocks(ty[2], (size_t) E * C * F);
@@ -1231,9 +1253,10 @@ void test_mv_blocks() {
         {k::kIQ1_M, 513, 4608, "IQ1_M N=513"},
         {k::kQ2_0, 1031, 4608, "Q2_0 N=1031"},
         {k::kMXFP4, 513, 4608, "MXFP4 N=513"},
+        {k::kQ5_1, 513, 4608, "Q5_1 N=513"},
     };
     for (const Case& cs : cases) {
-        const RngHold hold(cs.type == k::kQ2_0, cs.type == k::kMXFP4);
+        const RngHold hold(cs.type == k::kQ2_0, cs.type == k::kQ5_1);
         const int N = cs.N, K = cs.K;
         auto raw = rand_blocks(cs.type, (size_t) N * K);
         auto x = fvec(K, 2.0f);
@@ -2898,11 +2921,13 @@ void test_round6() {
                                 {k::kIQ2_S, k::kIQ3_S, k::kIQ4_NL},
                                 {k::kQ4_K, k::kQ4_K, k::kNVFP4},
                                 {k::kIQ2_XXS, k::kIQ2_XXS, k::kIQ1_S},
-                                {k::kIQ1_S, k::kIQ1_M, k::kIQ1_M}};
+                                {k::kIQ1_S, k::kIQ1_M, k::kIQ1_M},
+                                {k::kNVFP4, k::kNVFP4, k::kQ5_1}};
         const char* tnames[] = {"NVFP4",         "Q8_0",         "Q5_K",         "Q6_K",    "IQ3_XXS/NVFP4",
                                 "IQ4_XS/Q6_K", "IQ2_XXS/IQ2_XS/NVFP4", "IQ2_S/IQ3_S/IQ4_NL", "Q4_K/NVFP4",
-                                "IQ2_XXS/IQ1_S", "IQ1_S/IQ1_M"};
-        for (int ti = 0; ti < 11; ++ti) {
+                                "IQ2_XXS/IQ1_S", "IQ1_S/IQ1_M", "NVFP4/Q5_1"};
+        for (int ti = 0; ti < 12; ++ti) {
+            const RngHold hold(ti == 11, ti == 11);
             const int tg = types[ti][0], tu = types[ti][1], td = types[ti][2];
             const int Cin = 512;   // weight row width for gate/up (multiple of 256 for Q5_K/Q6_K)
             auto g = rand_blocks(tg, (size_t) E * F * Cin), u = rand_blocks(tu, (size_t) E * F * Cin),
