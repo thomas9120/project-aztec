@@ -8268,7 +8268,7 @@ def serve_on_screen(cfg_path: Path, a) -> int:
     rc = S.UI.serve(cmd, env, info)
     if rc not in (0, UPDATE_EXIT, RESTART_EXIT):
         last = last_line(log, seen)
-        fail(f"Maya stopped: its server ended with exit code {rc}",
+        fail(f"Aztec stopped: its server ended with exit code {rc}",
              (f"its engine's last line: {last} (the whole log: {log})" if last else "the reason is in its output")
              + f"; {ME} starts it again")
     return rc

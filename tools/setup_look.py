@@ -24,9 +24,10 @@ ACCENT, ACCENT2, ACCENT_TEXT, INFO_TEXT = "#8b7cff", "#38bdf8", "#b4aaff", "#7dd
 OK, OK_TEXT, WARN, DANGER, TINT = "#34d399", "#6ee7b7", "#fbbf24", "#fb7185", "#1d1b37"   # TINT: --st-accent-tint
 THEME = Theme(name="maya", primary=ACCENT, secondary=ACCENT2, accent=ACCENT, foreground=INK, background=BG,
               surface="#11132a", panel="#171a34", success=OK, warning=WARN, error=DANGER, dark=True)
-# "maya." in font8x8 (public domain: the IBM PC BIOS font), 2 x 2 of its pixels to a character cell, as binsider's
-FONT = {"m": (0x00, 0x00, 0x33, 0x7F, 0x7F, 0x6B, 0x63, 0x00), "a": (0x00, 0x00, 0x1E, 0x30, 0x3E, 0x33, 0x6E, 0x00),
-        "y": (0x00, 0x00, 0x33, 0x33, 0x33, 0x3E, 0x30, 0x1F), ".": (0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C, 0x00)}
+# "aztec." in font8x8 (public domain: the IBM PC BIOS font), 2 x 2 of its pixels to a character cell, as binsider's
+FONT = {"a": (0x00, 0x00, 0x1E, 0x30, 0x3E, 0x33, 0x6E, 0x00), "z": (0x00, 0x00, 0x3F, 0x19, 0x0C, 0x26, 0x3F, 0x00),
+        "t": (0x08, 0x0C, 0x3E, 0x0C, 0x0C, 0x2C, 0x18, 0x00), "e": (0x00, 0x00, 0x1E, 0x33, 0x3F, 0x03, 0x1E, 0x00),
+        "c": (0x00, 0x00, 0x1E, 0x33, 0x03, 0x33, 0x1E, 0x00), ".": (0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C, 0x00)}
 QUADRANTS = " ▘▝▀▖▌▞▛▗▚▐▜▄▙▟█"
 
 
@@ -72,8 +73,9 @@ def hints(*keys) -> Text:
 def splash(model: str | None = None) -> Text:
     """The logo and the line under it, which names the model once the setup knows it (its first question)."""
     tagline = Text.assemble((f"Set up {model or 'your model'} ", INK), ("on your own GPUs.", f"italic {ACCENT_TEXT}"))
-    lines = [gradient(row, "bold") for row in big("maya.")] + [
-        tagline, Text("─" * tagline.cell_len, LINE), Text("https://github.com/mw00/project-maya", f"italic {INK_SOFT}")]
+    lines = [gradient(row, "bold") for row in big("aztec.")] + [
+        tagline, Text("─" * tagline.cell_len, LINE),
+        Text("https://github.com/thomas9120/project-aztec", f"italic {INK_SOFT}")]
     return Text("\n", justify="center").join(lines)
 
 
@@ -146,9 +148,9 @@ def setup_card(app, spin: str) -> Text:
     """The card while the setup runs (setup_tui.SetupApp): its step, what runs now, the progress - or, for a
     start without a setup, what runs before Maya does (a compile after an update)."""
     n = app.cur
-    name = app.titles.get(n, "Starting" if app.steps else "Starting Maya")
+    name = app.titles.get(n, "Starting" if app.steps else "Starting Aztec")
     if app.pending is not None:
-        stopped = "Maya stopped" if app.serving is not None else "The setup stopped"
+        stopped = "Aztec stopped" if app.serving is not None else "The setup stopped"
         now = Text(f"{stopped} (below)", f"bold {DANGER}") if app.pending[2] == "fail" else \
             Text("Waiting for your answer (below)", f"bold {WARN}")
     else:
@@ -243,11 +245,11 @@ class StopScreen(ModalScreen):
             yield Static(Text(f"The dashboard and the API close, and the model leaves the GPUs. {self.me} starts it "
                               "again." if self.serving else f"Everything finished so far is kept: {self.me} continues "
                               "where it stopped. The command running now ends.", INK_SOFT))
-            yield OptionList(*(("Keep running", "Stop Maya") if self.serving else ("Keep going", "Stop the setup")))
+            yield OptionList(*(("Keep running", "Stop Aztec") if self.serving else ("Keep going", "Stop the setup")))
 
     def on_mount(self) -> None:
         box = self.query_one("#box")
-        box.border_title = title("Stop Maya?" if self.serving else "Stop the setup?")
+        box.border_title = title("Stop Aztec?" if self.serving else "Stop the setup?")
         box.border_subtitle = hints(("Enter", "Choose"), ("Esc", "Back"))
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:

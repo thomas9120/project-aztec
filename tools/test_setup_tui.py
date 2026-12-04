@@ -478,7 +478,7 @@ class Screen(unittest.IsolatedAsyncioTestCase):
                                                *([keys] if keys else []))
                 self.assertEqual(end[0], want)
                 if want == "fail":
-                    self.assertEqual(end[1][0], "Maya stopped: its server ended with exit code 3")
+                    self.assertEqual(end[1][0], "Aztec stopped: its server ended with exit code 3")
                     self.assertIn("boom", app.served)
                 else:
                     self.assertEqual(end[1], (Path("maya-test.json"), maya.UPDATE_EXIT))
@@ -502,8 +502,8 @@ class Screen(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(end, ("done", ("D:\\M", None)))
 
     def test_the_logo(self):                            # font8x8 in quadrant characters, its rows as wide as each other
-        rows = L.big("maya.")
-        self.assertEqual(len(rows), 3)
+        rows = L.big("aztec.")
+        self.assertEqual(len(rows), 4)
         self.assertEqual(len({len(r) for r in rows}), 1)
         self.assertTrue(set("".join(rows)) <= set(L.QUADRANTS))
         self.assertEqual(L.mix("#000000", "#ffffff", 0.5), "#808080")
